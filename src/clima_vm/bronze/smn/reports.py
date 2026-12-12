@@ -1,0 +1,211 @@
+"""Ingesta manual de avisos y observaciones públicas del SMN."""
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.request import urlopen
+
+from databricks.connect import DatabricksSession
+
+PRODUCTS = {
+    "acp": ("https://ssl.smn.gob.ar/feeds/avisocorto_GeoRSS.xml", "clima_vm.bronze.smn_acp_raw", "feed.xml"),
+    "observaciones": (
+        "https://ssl.smn.gob.ar/dpd/zipopendata.php?dato=tiepre",
+        "clima_vm.bronze.smn_observaciones_raw",
+        "estado.zip",
+    ),
+}
+STORE = Path(__file__).resolve().parents[4] / ".databricks" / "smn-reportes"
+SOURCE_LIMIT = 8 * 1024 * 1024
+STATION = "https://w2b.smn.gov.ar/oapi/collections/stations/items/0-20000-0-87448?f=json"
+SCHEMA = """
+    artifact_id STRING, source STRING, product STRING, source_url STRING,
+    fetched_at_utc TIMESTAMP, content_type STRING, payload_sha256 STRING,
+    byte_length LONG, metadata_json STRING, payload BINARY
+"""
+
+
+def acp_metadata(body):
+    if b"<!DOCTYPE" in body.upper():
+        raise ValueError("Declaración XML no admitida")
+    rss = ET.fromstring(body)
+    channel = rss.find("channel")
+    if rss.tag != "rss" or channel is None or "SMN" not in channel.findtext("title", ""):
+        raise ValueError("El contenido no corresponde al canal de avisos SMN")
+    items = channel.findall("item")
+    notices = []
+    for item in items:
+        title = item.findtext("title", "").strip()
+        number = re.search(r"\b(\d+)\s+del\s+\d{2}-\d{2}-\d{4}", title)
+        published = item.findtext("{http://purl.org/dc/elements/1.1/}date")
+        polygon = item.findtext("{http://www.georss.org/georss}polygon", "").strip()
+        if polygon:
+            coords = list(map(float, polygon.split()))
+            if (
+                len(coords) < 6
+                or len(coords) % 2
+                or any(not math.isfinite(v) or abs(v) > (90 if i % 2 == 0 else 180) for i, v in enumerate(coords))
+            ):
+                raise ValueError("Polígono GeoRSS inválido")
+        if not title:
+            raise ValueError("Item RSS sin título")
+        notices.append(
+            {
+                "title": title,
+                "number": number[1] if number else None,
+                "published": published,
+                "has_polygon": bool(polygon),
+            }
+        )
+    return {"channel": channel.findtext("title"), "items": len(items), "notices": notices}
+
+
+def observations_metadata(body):
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        entries = [i for i in archive.infolist() if re.fullmatch(r"estado_tiempo\d{8}\.txt", i.filename, re.IGNORECASE)]
+        if len(entries) != 1 or entries[0].file_size > SOURCE_LIMIT:
+            raise ValueError("ZIP sin un único boletín de tamaño válido")
+        text_bytes = archive.read(entries[0])
+    try:
+        text = text_bytes.decode("utf-8-sig")
+        encoding = "utf-8-sig"
+    except UnicodeDecodeError:
+        text = text_bytes.decode("latin-1")
+        encoding = "latin-1"
+    lines = [line for line in text.splitlines() if line.strip()]
+    # El boletín identifica la estación por nombre; la correspondencia WIGOS proviene del catálogo.
+    matches = [
+        line.strip().split(";") for line in lines if line.partition(";")[0].strip().casefold() == "villa reynolds"
+    ]
+    if len(matches) != 1 or len(matches[0]) < 10:
+        raise ValueError(f"Se esperaba exactamente una fila completa de Villa Reynolds; hay {len(matches)}")
+    values = [field.strip() for field in matches[0]]
+    datetime.strptime(values[2], "%H:%M")
+    return {
+        "member": entries[0].filename,
+        "text_encoding": encoding,
+        "text_sha256": hashlib.sha256(text_bytes).hexdigest(),
+        "station_count_rows": len(lines),
+        "station_name_reported": values[0],
+        "wigos_catalog_id": "0-20000-0-87448",
+        "station_catalog_url": STATION,
+        "date_label": values[1],
+        "time_label": values[2],
+        "time_zone": None,
+        "present_weather_label": values[3],
+        "station_row_fields": values,
+    }
+
+
+def inspect(product, body):
+    return acp_metadata(body) if product == "acp" else observations_metadata(body)
+
+
+def capture(product):
+    url, _, filename = PRODUCTS[product]
+    with urlopen(url, timeout=25) as response:
+        if response.url != url:
+            raise ValueError("Cambio inesperado de URL de origen")
+        body = response.read(SOURCE_LIMIT + 1)
+        mime = response.headers.get_content_type()
+    if len(body) > SOURCE_LIMIT:
+        raise ValueError("Se superó el tamaño máximo por descarga")
+    summary = inspect(product, body)
+    digest = hashlib.sha256(body).hexdigest()
+    id_ = hashlib.sha256(f"{url}\n{digest}".encode()).hexdigest()
+    root = STORE / product
+    root.mkdir(parents=True, exist_ok=True)
+    row = {
+        "artifact_id": id_,
+        "source": "SMN",
+        "product": product,
+        "source_url": url,
+        "fetched_at_utc": datetime.now(UTC).isoformat(),
+        "content_type": mime,
+        "payload_sha256": digest,
+        "byte_length": len(body),
+        "metadata_json": json.dumps(summary, ensure_ascii=False, sort_keys=True),
+    }
+    with TemporaryDirectory(dir=root) as temp:
+        staging = Path(temp) / id_
+        staging.mkdir()
+        (staging / filename).write_bytes(body)
+        (staging / "metadata.json").write_text(json.dumps(row, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            staging.rename(root / id_)
+        except FileExistsError:
+            pass
+    return id_
+
+
+def persist(spark, product, id_):
+    if not re.fullmatch(r"[0-9a-f]{64}", id_):
+        raise ValueError("Identificador inválido")
+    url, table, filename = PRODUCTS[product]
+    folder = STORE / product / id_
+    row = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+    body = (folder / filename).read_bytes()
+    summary = inspect(product, body)
+    digest = hashlib.sha256(body).hexdigest()
+    if (
+        (
+            row["artifact_id"],
+            row["source"],
+            row["product"],
+            row["source_url"],
+            row["byte_length"],
+            row["payload_sha256"],
+        )
+        != (id_, "SMN", product, url, len(body), digest)
+        or hashlib.sha256(f"{url}\n{digest}".encode()).hexdigest() != id_
+        or json.loads(row["metadata_json"]) != summary
+    ):
+        raise ValueError("El archivo local y los metadatos no coinciden")
+    row.update(fetched_at_utc=datetime.fromisoformat(row["fetched_at_utc"]), payload=body)
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} ({SCHEMA}) USING DELTA").collect()
+    spark.createDataFrame([row], schema=SCHEMA).createOrReplaceTempView("vm_smn_report")
+    metrics = spark.sql(f"""MERGE INTO {table} t USING vm_smn_report s ON t.artifact_id=s.artifact_id
+                            WHEN NOT MATCHED THEN INSERT *""").collect()
+    stored = spark.sql(
+        f"""SELECT sha2(payload,256), length(payload), payload_sha256, source_url, metadata_json
+                           FROM {table} WHERE artifact_id=:id""",
+        args={"id": id_},
+    ).collect()
+    if len(stored) != 1 or tuple(stored[0]) != (digest, len(body), digest, url, row["metadata_json"]):
+        raise RuntimeError("Verificación de la copia Delta fallida")
+    print(
+        json.dumps(
+            {
+                "table": table,
+                "artifact_id": id_,
+                "bytes": len(body),
+                "sha256": digest,
+                "merge": [r.asDict() for r in metrics],
+                "summary": summary,
+            },
+            ensure_ascii=True,
+        )
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("product", choices=PRODUCTS)
+    parser.add_argument("--replay", help="Reintenta el artefacto local usando su identificador")
+    parser.add_argument("--profile", default="DEFAULT")
+    args = parser.parse_args()
+    artifact = args.replay or capture(args.product)
+    print(f"Captura {args.product}: {artifact}", flush=True)
+    session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
+    try:
+        persist(session, args.product, artifact)
+    finally:
+        session.stop()

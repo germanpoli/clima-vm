@@ -10,6 +10,9 @@
 | Bronze · captura | Implementada | Tabla Delta `clima_vm.bronze.open_meteo_raw`. Captura `4a39de12-b97f-4f8a-b322-ced83d45de4e` a las 00:30:39 UTC del día 12 (21:30:39 ART del 11). |
 | Bronze · integridad | Verificada | SHA-256 `7447bc3f326878027e04192c6d5a63fd59c739ef8da025283572d4ac1d5e2343`. Tras repetir el mismo ID quedó una fila. Se comprobaron 72 horas consecutivas y 11 variables sin faltantes en esta captura. |
 | Bronze · revisión | Avance a Silver autorizado | [Captura y verificación](src/clima_vm/bronze/README.md). |
+| Bronze · radar RMA16 | Verificada | Fotograma del visor SINARAME, 12/12/2026 17:50 según etiqueta. PNG 512 × 512, 53.342 bytes. Lectura de Delta con SHA-256 coincidente y reintento con cero filas afectadas. Archivo volumétrico público de este radar aún sin verificar. |
+| Bronze · ACP SMN | Verificada | GeoRSS nacional de 7.659 bytes, 7 avisos, incluido el 4861 emitido a las 16:41 HOA. La carga y el replay verificaron el mismo SHA-256 con una sola fila. |
+| Bronze · observaciones SMN | Verificada | ZIP nacional de 3.197 bytes con 121 filas en el TXT. Una fila de Villa Reynolds del 12/12/2026 a las 17:00 según la fuente. SHA-256 verificado y reintento idempotente. |
 | Silver · primera carga | Verificada | Bronze versión 2. Una captura y 72 filas (24 previas modeladas, 48 pronóstico), cero nulos en las once variables. La fila del 12/12, 09–10 ART, indica 80 % y 13,9 mm pronosticados. |
 | Silver · reejecución | Verificada | Primera MERGE insertó 72 filas. La segunda afectó 0 y conservó las 72. En ambas ejecuciones se confirmó igualdad de filas y valores con Bronze transformada. |
 | Silver · revisión con el usuario | Pendiente | [Consulta y procedimiento de actualización](src/clima_vm/silver/README.md). Revisar antes de avanzar a Gold. |

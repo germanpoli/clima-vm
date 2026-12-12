@@ -1,5 +1,58 @@
 # Bronze de Villa Mercedes
 
+## Avisos y observaciones del SMN
+
+El módulo `clima_vm.bronze.smn.reports` consulta dos productos oficiales independientes y conserva bytes originales en Delta. Una fila representa una versión del archivo nacional. La clave combina la URL y la huella SHA-256. Si el organismo publica contenido idéntico, el reintento conserva la primera fecha de descarga de esa versión.
+
+| Producto | Tabla | Contenido y alcance |
+| --- | --- | --- |
+| [ACP GeoRSS](https://ssl.smn.gob.ar/feeds/avisocorto_GeoRSS.xml) | `clima_vm.bronze.smn_acp_raw` | XML completo con títulos, descripciones, fechas y polígonos publicados. Es una ventana rotativa de avisos oficiales. Un aviso menciona fenómenos previstos para un área. |
+| [Estado del tiempo presente](https://ssl.smn.gob.ar/dpd/zipopendata.php?dato=tiepre) | `clima_vm.bronze.smn_observaciones_raw` | ZIP original con TXT nacional. Se comprueba el CRC del miembro y se identifica por coincidencia completa del nombre una única fila de Villa Reynolds. La referencia WIGOS 0-20000-0-87448 procede del [catálogo oficial](https://w2b.smn.gov.ar/oapi/collections/stations/items/0-20000-0-87448?f=json). El nombre y la hora observados se preservan como texto. |
+
+Desde la raíz del proyecto, con el perfil DEFAULT disponible:
+
+```powershell
+.\.venv\Scripts\python.exe -m clima_vm.bronze.smn.reports acp
+.\.venv\Scripts\python.exe -m clima_vm.bronze.smn.reports observaciones
+```
+
+La descarga es local. El archivo original para repetir la carga queda en `.databricks/smn-reportes/<producto>/<artifact_id>/` y el programa verifica el binario leído desde Delta. Para reintentar sin volver a consultar el servicio, añadir `--replay <artifact_id>`. La ejecución es manual y en serie. La presencia de un aviso por granizo y una estación que informó tormenta son dos evidencias distintas; la confirmación de granizo en superficie requiere una observación explícita con hora y lugar.
+
+```sql
+SELECT fetched_at_utc, byte_length, sha2(payload,256) = payload_sha256 AS integro,
+       get_json_object(metadata_json,'$.items') AS avisos
+FROM clima_vm.bronze.smn_acp_raw ORDER BY fetched_at_utc DESC;
+
+SELECT fetched_at_utc, get_json_object(metadata_json,'$.station_name_reported') AS estacion,
+       get_json_object(metadata_json,'$.date_label') AS fecha_fuente,
+       get_json_object(metadata_json,'$.time_label') AS hora_fuente,
+       get_json_object(metadata_json,'$.present_weather_label') AS tiempo_reportado
+FROM clima_vm.bronze.smn_observaciones_raw ORDER BY fetched_at_utc DESC;
+```
+
+## Radar de Villa Reynolds
+
+`clima_vm.bronze.smn_radar_raw` conserva en Delta los bytes originales del PNG que publica SINARAME para el radar RMA16. El visor muestra una escala de reflectividad en dBZ. El archivo es una imagen de visualización procesada. La variable volumétrica, el barrido, la elevación y la proyección exacta no están especificados en ese PNG. No usar el color de un píxel como medición de granizo en superficie.
+
+Para descubrir un fotograma, abrir el [visor oficial](https://radares.hidricosargentina.gob.ar/), elegir **Radar individual → Villa Reynolds (RMA16)** y esperar a que aparezca la fecha del frame. En las herramientas del navegador, filtrar las peticiones de red por `/cache/RMA16/` y copiar la URL del PNG que corresponde al fotograma. También se puede leer la URL pública cargada con `document.querySelector('img.leaflet-image-layer[src*="/cache/RMA16/"]')?.src`. Usar una URL observada en el visor, porque los archivos en caché pueden expirar. Solo se realiza un GET por captura manual.
+
+```powershell
+.\.venv\Scripts\python.exe -m clima_vm.bronze.smn.radar --url https://radares.hidricosargentina.gob.ar/cache/RMA16/20261212175000.png
+.\.venv\Scripts\python.exe -m clima_vm.bronze.smn.radar --replay ed2c71c8b6dc29cb16b6af6f239b0a5b272ee597846f5e796f0013dbdfc0dede
+```
+
+El GET se hace desde la PC y Databricks Connect persiste el binario con el perfil DEFAULT. El PNG y los metadatos para reintentos quedan bajo `.databricks/smn-radar/<artifact_id>/`, fuera de Git. La clave combina URL y hash del contenido para conservar posibles revisiones de un mismo fotograma. La carga manual en serie comprueba la estructura y el CRC del PNG y verifica en Delta el SHA-256, el tamaño, la URL y la unicidad tras el MERGE.
+
+El campo `frame_time_label` guarda la fecha que exhibe el visor, sin asignarle una zona que no especifica. `fetched_at_utc` es el instante de descarga y `last_modified_http` es el encabezado del servidor. El archivo no contiene la cartografía de fondo del visor. La atribución corresponde a SINARAME, Subsecretaría de Recursos Hídricos. La [página oficial de condiciones de interpretación](https://www.argentina.gob.ar/obras-publicas/recursos-hidricos/sistema-nacional-de-radares-meteorologicos-sinarame/imagenes) remite al SMN para alertas. No se verificó una licencia específica de redistribución de estos PNG ni un endpoint público de volúmenes HDF5 de RMA16.
+
+```sql
+SELECT radar_id, frame_time_label, fetched_at_utc, width_px, height_px,
+       length(payload) AS bytes, sha2(payload,256) = payload_sha256 AS integro
+FROM clima_vm.bronze.smn_radar_raw ORDER BY fetched_at_utc DESC;
+```
+
+## Open-Meteo
+
 La tabla Delta administrada `clima_vm.bronze.open_meteo_raw` conserva una fila por captura. El primer producto es `forecast` de la [Forecast API de Open-Meteo](https://open-meteo.com/en/docs). Las consultas son manuales.
 
 ## Qué se guarda
