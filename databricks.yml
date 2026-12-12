@@ -1,0 +1,40 @@
+# Arquitectura medallion: un catalogo con tres esquemas existentes.
+bundle:
+  name: clima_vm
+  uuid: c24cfd0c-4226-40f0-afb9-ad91b6ab1e71
+
+include:
+  - resources/*.yml
+
+sync:
+  exclude:
+    - "*.bak"
+
+variables:
+  catalog:
+    description: Catalogo de Unity Catalog
+    default: clima_vm
+  bronze_schema:
+    description: Datos originales y metadatos de ingesta
+    default: bronze
+  silver_schema:
+    description: Datos limpios, normalizados y deduplicados
+    default: silver
+  gold_schema:
+    description: Agregados y productos de consumo
+    default: gold
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-6eb5bcc7-a40e.cloud.databricks.com
+  prod:
+    mode: production
+    workspace:
+      host: https://dbc-6eb5bcc7-a40e.cloud.databricks.com
+      root_path: /Workspace/Users/yosoyelpoli@gmail.com/.bundle/${bundle.name}/${bundle.target}
+    permissions:
+      - user_name: yosoyelpoli@gmail.com
+        level: CAN_MANAGE

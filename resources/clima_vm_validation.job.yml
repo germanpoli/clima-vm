@@ -1,0 +1,36 @@
+# Comprobacion manual de acceso; no ingiere ni transforma datos.
+resources:
+  jobs:
+    clima_vm_validation:
+      name: clima_vm_validation
+      description: Verifica acceso a las capas bronze, silver y gold de clima_vm.
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        purpose: access_validation
+      tasks:
+        - task_key: validate_bronze
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/check_layer.py
+            parameters: [--catalog, "${var.catalog}", --schema, "${var.bronze_schema}"]
+        - task_key: validate_silver
+          depends_on:
+            - task_key: validate_bronze
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/check_layer.py
+            parameters: [--catalog, "${var.catalog}", --schema, "${var.silver_schema}"]
+        - task_key: validate_gold
+          depends_on:
+            - task_key: validate_silver
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/check_layer.py
+            parameters: [--catalog, "${var.catalog}", --schema, "${var.gold_schema}"]
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

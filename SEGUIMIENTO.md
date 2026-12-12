@@ -1,0 +1,20 @@
+# Seguimiento de CLIMA VM
+
+Última revisión el 12 de diciembre de 2026, hora argentina.
+
+| Etapa | Estado | Evidencia o decisión pendiente |
+| --- | --- | --- |
+| Entorno | Verificado previamente | Python 3.12 en Windows, Databricks Connect, uv y perfil DEFAULT. Acceso a las tres capas. |
+| Bundle | Validado | Ejemplo de taxis retirado. Validación estricta en dev y prod. El job de comprobación queda sin desplegar. |
+| Bronze · red | Verificado | Worker Python serverless accedió a la Forecast API de Open-Meteo y recibió HTTP 200. |
+| Bronze · captura | Implementada | Tabla Delta `clima_vm.bronze.open_meteo_raw`. Captura `4a39de12-b97f-4f8a-b322-ced83d45de4e` a las 00:30:39 UTC del día 12 (21:30:39 ART del 11). |
+| Bronze · integridad | Verificada | SHA-256 `7447bc3f326878027e04192c6d5a63fd59c739ef8da025283572d4ac1d5e2343`. Tras repetir el mismo ID quedó una fila. Se comprobaron 72 horas consecutivas y 11 variables sin faltantes en esta captura. |
+| Bronze · revisión | Avance a Silver autorizado | [Captura y verificación](src/clima_vm/bronze/README.md). |
+| Silver · primera carga | Verificada | Bronze versión 2. Una captura y 72 filas (24 previas modeladas, 48 pronóstico), cero nulos en las once variables. La fila del 12/12, 09–10 ART, indica 80 % y 13,9 mm pronosticados. |
+| Silver · reejecución | Verificada | Primera MERGE insertó 72 filas. La segunda afectó 0 y conservó las 72. En ambas ejecuciones se confirmó igualdad de filas y valores con Bronze transformada. |
+| Silver · revisión con el usuario | Pendiente | [Consulta y procedimiento de actualización](src/clima_vm/silver/README.md). Revisar antes de avanzar a Gold. |
+| Web local | Implementada | Resumen del día, detalle horario y gráficos de lluvia y ráfagas. Sirve la captura de Bronze desde localhost. |
+| Gold | Pendiente | Revisión de Silver y autorización para definir los productos de consumo. |
+| Históricos y observaciones | Para evaluar | Historical Weather, Historical Forecast y Single Runs. Verificar cobertura de estaciones REM/SMN antes de estimar desempeño local. |
+
+La operación es manual, en serie y de una sola ciudad. El workspace usa Free Edition. Los targets comparten catálogo y esquemas; antes de automatizar se deberá decidir el aislamiento. La revisión histórica del entorno está en `REVISION_DATABRICKS.md`.
