@@ -30,3 +30,13 @@ SELECT hora_valida_local, temperatura_c, delta_temp_1h, delta_presion_1h,
 FROM clima_vm.gold.pronostico_vigente_horario
 ORDER BY hora_valida_local;
 ```
+
+## `clima_vm.gold.dataset_tormentas_horario`
+
+Dataset histórico horario listo para entrenamiento y evaluación probabilística de tormentas en MLflow, construido por `clima_vm.silver.historical_storm_dataset`:
+
+- **Features (`X`):** variables horarias de `clima_vm.silver.open_meteo_historico_horario` + derivadas (`delta_temp_1h`, `delta_presion_1h`, `delta_presion_3h`, `depresion_punto_rocio_c`, `cape_max_3h`, `rafaga_max_3h`, `precip_acum_3h`, `hora_del_dia`, `mes`).
+- **Targets (`y`):** etiquetas reales de superficie provenientes de `clima_vm.silver.metar_saor_horario` (estación Villa Reynolds `SAOR` / OMM `87448`):
+  - `y_tormenta_hora`: tormenta reportada (`TS` en METAR) en esa hora.
+  - `y_tormenta_prox_3h`: tormenta reportada en la ventana `[t, t+3h]`.
+  - `y_tormenta_prox_6h`: tormenta reportada en la ventana `[t, t+6h]`.

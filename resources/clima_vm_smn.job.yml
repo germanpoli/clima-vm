@@ -1,0 +1,45 @@
+# Pipeline programado Bronze -> Silver de fuentes públicas del SMN para Villa Mercedes.
+resources:
+  jobs:
+    clima_vm_smn:
+      name: "[${bundle.target}] Clima VM · SMN (Bronze → Silver)"
+      description: Captura horaria de observaciones (Villa Reynolds) y Avisos a Corto Plazo (ACP) del SMN en Bronze y normalizacion en Silver.
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 5 * * * ?"
+        timezone_id: "America/Argentina/San_Luis"
+        pause_status: UNPAUSED
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        pipeline: smn_medallion
+      tasks:
+        - task_key: bronze_smn_observaciones
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/bronze/smn/reports.py
+            parameters:
+              - observaciones
+        - task_key: silver_smn_observaciones
+          depends_on:
+            - task_key: bronze_smn_observaciones
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/silver/smn_observations.py
+        - task_key: bronze_smn_acp
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/bronze/smn/reports.py
+            parameters:
+              - acp
+        - task_key: silver_smn_acp
+          depends_on:
+            - task_key: bronze_smn_acp
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/silver/smn_acp.py
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

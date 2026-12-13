@@ -55,6 +55,7 @@ const WMO_LABELS = {
 
 const RISK_ORDER = { bajo: 0, moderado: 1, alto: 2 };
 const CHART_META = {
+  probml: { title: "Probabilidad ML de tormenta (próx. 3h) · %", key: "prob_tormenta_3h_pct", color: "#dc2626", type: "bar", fixedMax: 100 },
   temp: { title: "Temperatura horaria · °C", key: "temperatura_c", color: "#2563eb", type: "area" },
   rain: { title: "Precipitación horaria · mm", key: "precipitacion_mm", color: "#0284c7", type: "bar" },
   gust: { title: "Ráfagas máximas · km/h", key: "rafaga_kmh", color: "#0d9488", type: "line" },
@@ -192,17 +193,21 @@ function renderDay() {
   $("kpiPres").innerHTML = `${signed(minDpres?.delta_presion_1h)} <small>hPa</small>`;
   $("kpiPresNote").textContent = minDpres ? `Mayor caída en 1h a las ${minDpres.hour} h` : "Sin datos";
 
-  // Pico de riesgo del día
+  // Pico de riesgo del día (priorizando probabilidad ML si está disponible)
   const worstRow = dayRows.reduce((best, r) => {
     if (!best) return r;
+    const pR = Number.isFinite(r.prob_tormenta_3h_pct) ? r.prob_tormenta_3h_pct : -1;
+    const pB = Number.isFinite(best.prob_tormenta_3h_pct) ? best.prob_tormenta_3h_pct : -1;
+    if (pR >= 0 && pB >= 0 && Math.abs(pR - pB) >= 1) return pR > pB ? r : best;
     const diff = RISK_ORDER[r.nivel_riesgo_tormenta] - RISK_ORDER[best.nivel_riesgo_tormenta];
     if (diff !== 0) return diff > 0 ? r : best;
     return (r.cape_j_kg || 0) > (best.cape_j_kg || 0) ? r : best;
   }, null);
 
   const highCount = dayRows.filter((r) => r.nivel_riesgo_tormenta === "alto").length;
+  const mlPeakStr = Number.isFinite(worstRow?.prob_tormenta_3h_pct) ? ` · ${n(worstRow.prob_tormenta_3h_pct)}% ML` : "";
   $("dayPeakText").textContent = worstRow
-    ? `Riesgo ${worstRow.nivel_riesgo_tormenta} a las ${worstRow.hour} h${highCount > 1 ? ` (${highCount} h en alto)` : ""}`
+    ? `Riesgo ${worstRow.nivel_riesgo_tormenta}${mlPeakStr} a las ${worstRow.hour} h${highCount > 1 ? ` (${highCount} h en alto)` : ""}`
     : "Sin datos";
 
   const jumpBtn = $("jumpPeakBtn");
@@ -250,6 +255,7 @@ function renderDay() {
         `${nInt(r.prob_precipitacion_pct)} %`,
         `${n(r.rafaga_kmh)} km/h`,
         `${nInt(r.cape_j_kg)}`,
+        Number.isFinite(r.prob_tormenta_3h_pct) ? `${n(r.prob_tormenta_3h_pct)} %` : "—",
         wmoText(r.codigo_tiempo_wmo),
       ].forEach((val) => {
         const td = document.createElement("td");
@@ -300,6 +306,16 @@ function renderHour(scrollStrip = false) {
   const badge = $("riskBadge");
   badge.className = `risk-headline risk-${r.nivel_riesgo_tormenta}`;
   badge.textContent = `Riesgo ${r.nivel_riesgo_tormenta} de tormenta`;
+  const mlPct = r.prob_tormenta_3h_pct;
+  if (Number.isFinite(mlPct)) {
+    $("mlProbBox").hidden = false;
+    $("mlProbValue").textContent = `${n(mlPct)} %`;
+    const bar = $("mlProbBar");
+    bar.style.width = `${Math.max(2, Math.min(100, mlPct))}%`;
+    bar.className = `ml-prob-bar ${mlPct >= 35 ? "ml-alto" : mlPct >= 15 ? "ml-moderado" : "ml-bajo"}`;
+  } else {
+    $("mlProbBox").hidden = true;
+  }
   $("riskReason").textContent = explainRisk(r);
 
   // Marcar selección en tira horizontal
@@ -316,6 +332,7 @@ function renderHour(scrollStrip = false) {
     ["Lluvia / Prob.", `${n(r.precipitacion_mm)} mm · ${nInt(r.prob_precipitacion_pct)}%`],
     ["Ráfagas / Viento", `${n(r.rafaga_kmh)} / ${n(r.viento_kmh)} km/h`],
     ["CAPE", `${nInt(r.cape_j_kg)} J/kg`],
+    ["Prob. ML (próx. 3h)", Number.isFinite(r.prob_tormenta_3h_pct) ? `${n(r.prob_tormenta_3h_pct)} %` : "—"],
     ["Punto de rocío", `${n(r.punto_rocio_c)} °C`],
   ];
   $("hourDetail").innerHTML = readings
@@ -350,7 +367,7 @@ function drawDetailChart(canvas, meta) {
     high = Math.max(1, Math.ceil(Math.max(...vals) * 2) / 2);
   } else {
     low = 0;
-    high = Math.max(1, Math.ceil(Math.max(...vals) * 1.15));
+    high = meta.fixedMax ? Math.max(meta.fixedMax, Math.ceil(Math.max(...vals))) : Math.max(1, Math.ceil(Math.max(...vals) * 1.15));
   }
 
   const x = (i) => left + ((right - left) * (i + 0.5)) / dayRows.length;
@@ -459,6 +476,55 @@ function updateFreshness(captureDate) {
   }
 }
 
+function renderSmn(smn) {
+  const card = $("smnCard");
+  const banner = $("acpBanner");
+  const obs = smn?.latest_observation;
+  const acps = smn?.acp_villa_mercedes || [];
+
+  // Banner oficial si hay un ACP emitido en las últimas 3 horas para Villa Mercedes
+  const activeAcp = acps.find((a) => {
+    const dt = parseUtc(a.emitido_utc);
+    return dt && Date.now() - dt.getTime() <= 3 * 3600 * 1000;
+  });
+  if (activeAcp) {
+    banner.hidden = false;
+    const dt = parseUtc(activeAcp.emitido_utc);
+    banner.innerHTML = `<strong>Aviso a Corto Plazo SMN N° ${activeAcp.aviso_numero} (vigente · ${
+      dt ? stampFmt.format(dt) + " ART" : activeAcp.emitido_local
+    }):</strong> ${activeAcp.fenomeno || activeAcp.titulo}.`;
+  } else {
+    banner.hidden = true;
+  }
+
+  if (!obs && !acps.length) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  if (obs) {
+    $("smnWeatherTitle").textContent = `${n(obs.temperatura_c)} °C · ${obs.tiempo_presente || "Sin detalle"}`;
+    const obsTime = String(obs.hora_observacion_local || "").replace("T", " ").slice(0, 16);
+    $("smnTimeBadge").textContent = `Medido ${obsTime} ART`;
+    $("smnTimeBadge").className = `freshness-pill ${obs.indica_tormenta ? "stale" : "fresh"}`;
+    $("smnStats").innerHTML = `
+      <div class="smn-stat"><span>Humedad</span><b>${nInt(obs.humedad_relativa_pct)} %</b></div>
+      <div class="smn-stat"><span>Viento</span><b>${obs.viento_direccion_texto || "—"} ${nInt(obs.viento_kmh)} km/h</b></div>
+      <div class="smn-stat"><span>Presión estación</span><b>${n(obs.presion_hpa)} hPa</b></div>
+      <div class="smn-stat"><span>Visibilidad</span><b>${n(obs.visibilidad_km)} km</b></div>
+    `;
+  }
+  if (acps.length) {
+    const last = acps[0];
+    const dt = parseUtc(last.emitido_utc);
+    $("smnAcpNote").textContent = `Último ACP oficial SMN para Villa Mercedes: N° ${last.aviso_numero} (${
+      dt ? stampFmt.format(dt) + " ART" : last.emitido_local
+    }) — ${last.fenomeno || last.titulo}.`;
+  } else {
+    $("smnAcpNote").textContent = "Sin avisos a muy corto plazo (ACP) registrados para Villa Mercedes.";
+  }
+}
+
 async function loadGold(refresh = false) {
   const btn = $("refreshBtn");
   btn.disabled = true;
@@ -482,8 +548,11 @@ async function loadGold(refresh = false) {
     const captureDate = parseUtc(src.latest_capture_utc);
     const loadedDate = parseUtc(src.loaded_at_utc);
     updateFreshness(captureDate);
+    renderSmn(data.smn);
 
-    $("originMeta").textContent = `Databricks · ${src.table} (${src.row_count} filas) vía ${src.warehouse_name}. Última captura Open-Meteo: ${
+    $("originMeta").textContent = `Databricks · ${src.table} (${src.row_count} filas)${
+      src.ml_model ? ` · ML ${src.ml_model}` : ""
+    } + SMN Silver vía ${src.warehouse_name}. Última captura Open-Meteo: ${
       captureDate ? stampFmt.format(captureDate) + " ART" : "—"
     }.`;
     $("refreshMeta").textContent = `Leído desde Gold: ${loadedDate ? stampFmt.format(loadedDate) + " ART" : "—"}`;

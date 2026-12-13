@@ -1,0 +1,21 @@
+# Entrenamiento manual (serverless) del modelo probabilístico baseline de tormentas (3h) en MLflow + Unity Catalog.
+resources:
+  jobs:
+    clima_vm_train_storm:
+      name: "[${bundle.target}] Clima VM · ML Baseline Tormentas 3h (MLflow)"
+      description: Entrena y compara clasificadores probabilísticos calibrados sobre clima_vm.gold.dataset_tormentas_horario y registra el mejor modelo en Unity Catalog (@challenger).
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        pipeline: ml_storm_baseline
+      tasks:
+        - task_key: train_storm_baseline
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/ml/train_storm_baseline.py
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

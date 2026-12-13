@@ -657,3 +657,110 @@ th {
   .kpis { grid-template-columns: 1fr; }
   .topbar-inner { padding: 10px 0; flex-wrap: wrap; }
 }
+
+
+/* Probabilidad ML de tormenta + Observación real SMN + Banner ACP */
+.acp-banner {
+  background: #fff1f2;
+  color: #9f1239;
+  border: 1px solid #fecdd3;
+  border-radius: 14px;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  font-size: 0.9rem;
+}
+
+.ml-prob-box {
+  margin: 12px 0 10px;
+  padding: 10px 12px;
+  background: var(--surface-tint);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+
+.ml-prob-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ml-prob-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.ml-prob-value {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.ml-prob-track {
+  height: 7px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.ml-prob-bar {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.ml-prob-bar.ml-bajo { background: var(--bajo-dot); }
+.ml-prob-bar.ml-moderado { background: var(--mod-dot); }
+.ml-prob-bar.ml-alto { background: var(--alto-dot); }
+
+.smn-card {
+  margin-top: 18px;
+  padding: 18px 22px;
+}
+
+.smn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.smn-head h2 {
+  margin: 2px 0 0;
+  font-size: 1.12rem;
+}
+
+.smn-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.smn-stat {
+  background: var(--surface-tint);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.smn-stat span {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.smn-stat b {
+  font-size: 0.96rem;
+}
+
+.smn-acp-note {
+  margin: 12px 0 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+}

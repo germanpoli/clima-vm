@@ -1,19 +1,18 @@
-"""Ingesta manual de avisos y observaciones públicas del SMN."""
+"""Ingesta de avisos y observaciones públicas del SMN (local o Databricks Job)."""
 
 import argparse
 import hashlib
 import io
 import json
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
-
-from databricks.connect import DatabricksSession
+from urllib.request import Request, urlopen
 
 PRODUCTS = {
     "acp": ("https://ssl.smn.gob.ar/feeds/avisocorto_GeoRSS.xml", "clima_vm.bronze.smn_acp_raw", "feed.xml"),
@@ -23,7 +22,11 @@ PRODUCTS = {
         "estado.zip",
     ),
 }
-STORE = Path(__file__).resolve().parents[4] / ".databricks" / "smn-reportes"
+STORE = (
+    Path(__file__).resolve().parents[4] / ".databricks" / "smn-reportes"
+    if "__file__" in globals()
+    else Path("/tmp/smn-reportes")
+)
 SOURCE_LIMIT = 8 * 1024 * 1024
 STATION = "https://w2b.smn.gov.ar/oapi/collections/stations/items/0-20000-0-87448?f=json"
 SCHEMA = """
@@ -85,22 +88,23 @@ def observations_metadata(body):
     matches = [
         line.strip().split(";") for line in lines if line.partition(";")[0].strip().casefold() == "villa reynolds"
     ]
-    if len(matches) != 1 or len(matches[0]) < 10:
-        raise ValueError(f"Se esperaba exactamente una fila completa de Villa Reynolds; hay {len(matches)}")
-    values = [field.strip() for field in matches[0]]
-    datetime.strptime(values[2], "%H:%M")
+    if len(matches) > 1 or (len(matches) == 1 and len(matches[0]) < 10):
+        raise ValueError(f"Se esperaba a lo sumo una fila completa de Villa Reynolds; hay {len(matches)}")
+    values = [field.strip() for field in matches[0]] if matches else None
+    if values:
+        datetime.strptime(values[2], "%H:%M")
     return {
         "member": entries[0].filename,
         "text_encoding": encoding,
         "text_sha256": hashlib.sha256(text_bytes).hexdigest(),
         "station_count_rows": len(lines),
-        "station_name_reported": values[0],
+        "station_name_reported": values[0] if values else None,
         "wigos_catalog_id": "0-20000-0-87448",
         "station_catalog_url": STATION,
-        "date_label": values[1],
-        "time_label": values[2],
+        "date_label": values[1] if values else None,
+        "time_label": values[2] if values else None,
         "time_zone": None,
-        "present_weather_label": values[3],
+        "present_weather_label": values[3] if values else None,
         "station_row_fields": values,
     }
 
@@ -109,9 +113,14 @@ def inspect(product, body):
     return acp_metadata(body) if product == "acp" else observations_metadata(body)
 
 
-def capture(product):
+def in_databricks_job():
+    return bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
+
+
+def capture(product, persist_cache=True):
     url, _, filename = PRODUCTS[product]
-    with urlopen(url, timeout=25) as response:
+    req = Request(url, headers={"User-Agent": "clima_vm/0.1"})
+    with urlopen(req, timeout=25) as response:
         if response.url != url:
             raise ValueError("Cambio inesperado de URL de origen")
         body = response.read(SOURCE_LIMIT + 1)
@@ -121,8 +130,6 @@ def capture(product):
     summary = inspect(product, body)
     digest = hashlib.sha256(body).hexdigest()
     id_ = hashlib.sha256(f"{url}\n{digest}".encode()).hexdigest()
-    root = STORE / product
-    root.mkdir(parents=True, exist_ok=True)
     row = {
         "artifact_id": id_,
         "source": "SMN",
@@ -134,25 +141,31 @@ def capture(product):
         "byte_length": len(body),
         "metadata_json": json.dumps(summary, ensure_ascii=False, sort_keys=True),
     }
-    with TemporaryDirectory(dir=root) as temp:
-        staging = Path(temp) / id_
-        staging.mkdir()
-        (staging / filename).write_bytes(body)
-        (staging / "metadata.json").write_text(json.dumps(row, ensure_ascii=False, indent=2), encoding="utf-8")
-        try:
-            staging.rename(root / id_)
-        except FileExistsError:
-            pass
-    return id_
+    if persist_cache:
+        root = STORE / product
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=root) as temp:
+            staging = Path(temp) / id_
+            staging.mkdir()
+            (staging / filename).write_bytes(body)
+            (staging / "metadata.json").write_text(json.dumps(row, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                staging.rename(root / id_)
+            except FileExistsError:
+                pass
+    return id_, row, body
 
 
-def persist(spark, product, id_):
+def persist(spark, product, id_, row=None, body=None):
     if not re.fullmatch(r"[0-9a-f]{64}", id_):
         raise ValueError("Identificador inválido")
     url, table, filename = PRODUCTS[product]
-    folder = STORE / product / id_
-    row = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
-    body = (folder / filename).read_bytes()
+    if row is None or body is None:
+        folder = STORE / product / id_
+        row = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        body = (folder / filename).read_bytes()
+    else:
+        row = dict(row)
     summary = inspect(product, body)
     digest = hashlib.sha256(body).hexdigest()
     if (
@@ -202,10 +215,22 @@ if __name__ == "__main__":
     parser.add_argument("--replay", help="Reintenta el artefacto local usando su identificador")
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
-    artifact = args.replay or capture(args.product)
+    in_job = in_databricks_job()
+    if args.replay:
+        artifact, row, body = args.replay, None, None
+    else:
+        artifact, row, body = capture(args.product, persist_cache=not in_job)
     print(f"Captura {args.product}: {artifact}", flush=True)
-    session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
+    if in_job:
+        from pyspark.sql import SparkSession
+
+        session = SparkSession.builder.getOrCreate()
+    else:
+        from databricks.connect import DatabricksSession
+
+        session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        persist(session, args.product, artifact)
+        persist(session, args.product, artifact, row=row, body=body)
     finally:
-        session.stop()
+        if not in_job:
+            session.stop()

@@ -1,6 +1,18 @@
 # CLIMA VM — Estado del proyecto
 
-Actualizado el 12 de diciembre de 2026 (Villa Mercedes).
+Actualizado el 13 de diciembre de 2026 (Villa Mercedes).
+
+**Dataset histórico de tormentas materializado (Bronze → Silver → Gold).** Se verificó acceso HTTP 200 desde serverless y se ingirió el histórico `2025-09-01` → `2026-12-12`:
+- `clima_vm.bronze.open_meteo_historical_raw` (6 chunks, `historical-forecast-api`, 0 nulos en las 10 variables operativas incluyendo `cape`) → `clima_vm.silver.open_meteo_historico_horario` (11.232 horas).
+- `clima_vm.bronze.iem_metar_saor_raw` (archivo METAR/ASOS oficial de Villa Reynolds `SAOR` / OMM `87448`, 10.901 filas) → `clima_vm.silver.metar_saor_horario` (10.901 horas).
+- `clima_vm.gold.dataset_tormentas_horario` (10.901 filas horarias entre `2025-09-08 10:00` y `2026-12-11 20:00` local, con features de tendencia/ventana y targets `y_tormenta_hora`: 260 positivos, `y_tormenta_prox_3h`: 544, `y_tormenta_prox_6h`: 781). También se verificó disponibilidad de la API REM San Luis (`id_estacion: 42` Villa Mercedes y `60` Villa Reynolds) para enriquecimiento/validación urbana futura.
+
+**Modelo probabilístico baseline de tormentas (3h) en producción (`@prod`) y conectado a Gold + web local.** Se ejecutó [train_storm_baseline.py](src/clima_vm/ml/train_storm_baseline.py) vía Lakeflow Job [clima_vm_train_storm.job.yml](resources/clima_vm_train_storm.job.yml) sobre `clima_vm.gold.dataset_tormentas_horario` (split temporal 70/15/15 sin fuga de datos; experimento `/Users/yosoyelpoli@gmail.com/clima_vm/tormenta_prob_3h_baseline`). El ganador `hist_gbdt_sigmoid` quedó registrado como **`clima_vm.gold.tormenta_prob_3h` v1 (`@prod` y `@challenger`)** con ROC-AUC `0.864`, PR-AUC `0.481`, Brier Score `0.0728` (BSS `+25.2 %`) y ECE `0.0149`. [forecast_current.py](src/clima_vm/gold/forecast_current.py) ahora puntúa automáticamente cada hora en `clima_vm.gold.pronostico_vigente_horario` (`prob_tormenta_3h_ml`, `prob_tormenta_3h_pct`, `modelo_tormenta_version`) en `dev` y `prod` (117/117 horas puntuadas; rango `0.9 %`–`66.6 %`, detectando `61.8 %` a las 16:00 y `55.4 %` a las 17:00 del 12/12 — fuera del entrenamiento — justo cuando cayó la tormenta real y se emitió el ACP 4861). [serve_weather.py](scripts/serve_weather.py) y la web local ahora muestran la probabilidad ML, gráfico horario `Prob. ML`, observación real de Villa Reynolds (SMN) y avisos ACP vigentes de Villa Mercedes.
+
+**Silver SMN verificada y Lakeflow Job desplegado en `dev` y `prod` (horario).**
+- `clima_vm.silver.smn_observaciones` ([smn_observations.py](src/clima_vm/silver/smn_observations.py)): normaliza Villa Reynolds (`WIGOS 0-20000-0-87448`), verificada en `dev` con 2 observaciones (`2026-12-12 17:00` y `2026-12-13 17:00`).
+- `clima_vm.silver.smn_acp` ([smn_acp.py](src/clima_vm/silver/smn_acp.py)): normaliza el GeoRSS de avisos a corto plazo con detección espacial por polígono + departamento (`afecta_villa_mercedes`), verificada en `dev` con 14 avisos (`2026-12-12 16:19` → `2026-12-13 18:11`, ACP 4861 detectado para Villa Mercedes con granizo).
+- [reports.py](src/clima_vm/bronze/smn/reports.py) quedó adaptado para Databricks Jobs (`__file__` seguro, sin caché local) y [clima_vm_smn.job.yml](resources/clima_vm_smn.job.yml) (4 tareas serverless `STANDARD`, cron horario `0 5 * * * ?` en `America/Argentina/San_Luis`) se probó en verde en `dev` y quedó desplegado en `prod`.
 
 **Dos fuentes SMN verificadas en Bronze.** `clima_vm.bronze.smn_acp_raw` conserva el GeoRSS completo de siete avisos, incluido el ACP 4861 por tormentas fuertes y granizo. `clima_vm.bronze.smn_observaciones_raw` conserva el ZIP de 121 filas con una observación «Nublado con tormenta» de Villa Reynolds a las 17:00 según el TXT (zona sin especificar). Ambas primeras cargas insertaron una fila y sus reintentos afectaron cero; se verificaron hashes en Delta. [Procedimiento y consultas](src/clima_vm/bronze/README.md).
 

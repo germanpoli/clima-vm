@@ -17,6 +17,8 @@ from databricks.sdk.service.sql import Disposition, Format, StatementState
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 GOLD_TABLE = "clima_vm.gold.pronostico_vigente_horario"
+SMN_OBS_TABLE = "clima_vm.silver.smn_observaciones"
+SMN_ACP_TABLE = "clima_vm.silver.smn_acp"
 
 GOLD_QUERY = f"""
 SELECT
@@ -39,9 +41,53 @@ SELECT
     viento_kmh,
     rafaga_kmh,
     codigo_tiempo_wmo,
-    nivel_riesgo_tormenta
+    nivel_riesgo_tormenta,
+    prob_tormenta_3h_ml,
+    prob_tormenta_3h_pct,
+    modelo_tormenta_version
 FROM {GOLD_TABLE}
 ORDER BY hora_valida_local
+""".strip()
+
+SMN_OBS_QUERY = f"""
+SELECT
+    wigos_id,
+    estacion,
+    CAST(hora_observacion_local AS STRING) AS hora_observacion_local,
+    CAST(hora_observacion_utc AS STRING) AS hora_observacion_utc,
+    tiempo_presente,
+    indica_tormenta,
+    indica_lluvia,
+    indica_granizo,
+    visibilidad_km,
+    temperatura_c,
+    humedad_relativa_pct,
+    viento_direccion_texto,
+    viento_kmh,
+    presion_hpa,
+    CAST(fetched_at_utc AS STRING) AS fetched_at_utc
+FROM {SMN_OBS_TABLE}
+ORDER BY hora_observacion_local DESC
+LIMIT 1
+""".strip()
+
+SMN_ACP_QUERY = f"""
+SELECT
+    aviso_numero,
+    CAST(emitido_local AS STRING) AS emitido_local,
+    CAST(emitido_utc AS STRING) AS emitido_utc,
+    titulo,
+    fenomeno,
+    menciona_tormenta,
+    menciona_granizo,
+    menciona_rafagas,
+    zonas_afectadas_texto,
+    incluye_villa_mercedes_poligono,
+    menciona_gral_pedernera
+FROM {SMN_ACP_TABLE}
+WHERE afecta_villa_mercedes = TRUE
+ORDER BY emitido_utc DESC
+LIMIT 3
 """.strip()
 
 FLOAT_COLS = {
@@ -56,8 +102,22 @@ FLOAT_COLS = {
     "cape_j_kg",
     "viento_kmh",
     "rafaga_kmh",
+    "prob_tormenta_3h_ml",
+    "prob_tormenta_3h_pct",
+    "visibilidad_km",
+    "presion_hpa",
 }
 INT_COLS = {"codigo_tiempo_wmo"}
+BOOL_COLS = {
+    "indica_tormenta",
+    "indica_lluvia",
+    "indica_granizo",
+    "menciona_tormenta",
+    "menciona_granizo",
+    "menciona_rafagas",
+    "incluye_villa_mercedes_poligono",
+    "menciona_gral_pedernera",
+}
 
 
 def ensure_databricks_cli_in_path() -> None:
@@ -101,6 +161,8 @@ def cast_value(col: str, raw: str | None):
         return float(raw)
     if col in INT_COLS:
         return int(raw)
+    if col in BOOL_COLS:
+        return str(raw).lower() == "true"
     return raw
 
 
@@ -123,10 +185,10 @@ class GoldDataSource:
             self._cache = payload
             return payload
 
-    def _fetch_from_databricks(self) -> dict:
+    def _run_query(self, sql: str) -> list[dict]:
         response = self.client.statement_execution.execute_statement(
             warehouse_id=self.warehouse_id,
-            statement=GOLD_QUERY,
+            statement=sql,
             wait_timeout="50s",
             disposition=Disposition.INLINE,
             format=Format.JSON_ARRAY,
@@ -134,15 +196,25 @@ class GoldDataSource:
         state = response.status.state if response.status else None
         if state != StatementState.SUCCEEDED:
             err = response.status.error.message if (response.status and response.status.error) else str(state)
-            raise RuntimeError(f"Error consultando Gold en Databricks: {err}")
-
+            raise RuntimeError(f"Error consultando Databricks: {err}")
         columns = [col.name for col in response.manifest.schema.columns]
         raw_rows = response.result.data_array or []
-        rows = [
-            {col: cast_value(col, val) for col, val in zip(columns, raw_row)}
-            for raw_row in raw_rows
-        ]
+        return [{col: cast_value(col, val) for col, val in zip(columns, raw_row)} for raw_row in raw_rows]
+
+    def _fetch_from_databricks(self) -> dict:
+        rows = self._run_query(GOLD_QUERY)
+        try:
+            obs_rows = self._run_query(SMN_OBS_QUERY)
+            latest_obs = obs_rows[0] if obs_rows else None
+        except Exception:
+            latest_obs = None
+        try:
+            acp_rows = self._run_query(SMN_ACP_QUERY)
+        except Exception:
+            acp_rows = []
+
         fetched_values = sorted({r["fetched_at_utc"] for r in rows if r.get("fetched_at_utc")})
+        model_versions = sorted({r["modelo_tormenta_version"] for r in rows if r.get("modelo_tormenta_version")})
         return {
             "source": {
                 "table": GOLD_TABLE,
@@ -151,7 +223,12 @@ class GoldDataSource:
                 "profile": self.profile,
                 "row_count": len(rows),
                 "latest_capture_utc": fetched_values[-1] if fetched_values else None,
+                "ml_model": model_versions[-1] if model_versions else None,
                 "loaded_at_utc": datetime.now(timezone.utc).isoformat(),
+            },
+            "smn": {
+                "latest_observation": latest_obs,
+                "acp_villa_mercedes": acp_rows,
             },
             "rows": rows,
         }

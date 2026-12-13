@@ -1,6 +1,6 @@
 # Seguimiento de CLIMA VM
 
-Última revisión el 12 de diciembre de 2026, hora argentina.
+Última revisión el 13 de diciembre de 2026, hora argentina.
 
 | Etapa | Estado | Evidencia o decisión pendiente |
 | --- | --- | --- |
@@ -16,9 +16,12 @@
 | Silver · primera carga | Verificada | Bronze versión 2. Una captura y 72 filas (24 previas modeladas, 48 pronóstico), cero nulos en las once variables. La fila del 12/12, 09–10 ART, indica 80 % y 13,9 mm pronosticados. |
 | Silver · reejecución | Verificada | Primera MERGE insertó 72 filas. La segunda afectó 0 y conservó las 72. En ambas ejecuciones se confirmó igualdad de filas y valores con Bronze transformada. |
 | Silver · revisión con el usuario | Aprobada | [Consulta y procedimiento de actualización](src/clima_vm/silver/README.md). Revisada y aprobada para avanzar a Gold. |
-| Web local | Conectada a Gold | Rediseño claro minimalista servido en `http://127.0.0.1:8765` vía `scripts/serve_weather.py`. Consulta `clima_vm.gold.pronostico_vigente_horario` por SQL Statement Execution API (`databricks-sdk`). |
-| Gold · v1 | Verificada | Tabla Delta `clima_vm.gold.pronostico_vigente_horario` (96 filas vía MERGE). Última captura vigente por hora, `delta_temp_1h`, `delta_presion_1h` y `nivel_riesgo_tormenta`. [Ver Gold](src/clima_vm/gold/README.md). |
-| Job automatizado (Open-Meteo) | Desplegado en `dev` y `prod` | Lakeflow Job `clima_vm_open_meteo` (`resources/clima_vm_open_meteo.job.yml`), serverless `STANDARD`, 3 tareas (`Bronze → Silver → Gold`). Corrida en `dev` exitosa (Silver: 216 filas / 3 capturas). Schedule activo en `prod` cada 3 horas (`America/Argentina/San_Luis`). |
-| Históricos y observaciones | Para evaluar | Historical Weather, Historical Forecast y Single Runs. Verificar cobertura de estaciones REM/SMN antes de estimar desempeño local. |
+| Web local | Conectada a Gold + ML + SMN | Servida en `http://127.0.0.1:8765` vía `scripts/serve_weather.py`. Muestra pronóstico Gold, probabilidad ML de tormenta (`prob_tormenta_3h_pct` + pestaña de gráfico), observación real SMN Villa Reynolds y banner/referencia de avisos ACP de Villa Mercedes. |
+| Gold · v2 (con ML) | Verificada en `dev` y `prod` | `clima_vm.gold.pronostico_vigente_horario` (117 filas vía MERGE) ahora incluye `prob_tormenta_3h_ml`, `prob_tormenta_3h_pct` y `modelo_tormenta_version` puntuados con `models:/clima_vm.gold.tormenta_prob_3h@prod`. |
+| Job automatizado (Open-Meteo) | Desplegado en `dev` y `prod` | Lakeflow Job `clima_vm_open_meteo` (`resources/clima_vm_open_meteo.job.yml`), serverless `STANDARD`, 3 tareas (`Bronze → Silver → Gold`). Corrida en `dev` exitosa y schedule activo en `prod` cada 3 horas (`clima_vm.bronze.open_meteo_raw` ya acumula 15 capturas). |
+| Silver · SMN (observaciones y ACP) | Verificada | `clima_vm.silver.smn_observaciones` (1 fila Villa Reynolds, idempotente) y `clima_vm.silver.smn_acp` (7 avisos, ACP 4861 detectado por polígono y Gral. Pedernera para Villa Mercedes, idempotente). |
+| Job automatizado (SMN) | Desplegado en `dev` y `prod` | `resources/clima_vm_smn.job.yml` (4 tareas serverless `STANDARD`, cron horario `:05`). Corrida en `dev` exitosa (4/4 tareas en verde: 14 avisos ACP y 2 observaciones de Villa Reynolds en Silver). Desplegado en `prod` con schedule activo. |
+| Dataset histórico de tormentas | Materializado en Gold | `clima_vm.bronze.open_meteo_historical_raw` (6 chunks) + `clima_vm.bronze.iem_metar_saor_raw` (10.901 obs `SAOR`) → `clima_vm.gold.dataset_tormentas_horario` (10.901 horas `2025-09-08` a `2026-12-11`; `y_tormenta_hora`: 260, `prox_3h`: 544, `prox_6h`: 781). API REM San Luis (`id=42` Villa Mercedes) también verificada HTTP 200. |
+| ML Baseline · Tormentas 3h | Promovido a `@prod` en UC | `resources/clima_vm_train_storm.job.yml` ejecutado en `dev` (MLflow experiment `/Users/yosoyelpoli@gmail.com/clima_vm/tormenta_prob_3h_baseline`). Modelo ganador `hist_gbdt_sigmoid` promovido como `clima_vm.gold.tormenta_prob_3h` v1 (`@prod`): ROC-AUC `0.864`, PR-AUC `0.481`, Brier `0.0728` (BSS `+25.2 %`), ECE `0.0149`. Validación fuera de muestra del 12/12: `61.8 %` a las 16:00 y `55.4 %` a las 17:00 coincidiendo con ACP 4861 y tormenta real en Villa Reynolds. |
 
 La operación es manual, en serie y de una sola ciudad. El workspace usa Free Edition. Los targets comparten catálogo y esquemas; antes de automatizar se deberá decidir el aislamiento. La revisión histórica del entorno está en `REVISION_DATABRICKS.md`.

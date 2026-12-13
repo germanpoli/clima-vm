@@ -40,6 +40,7 @@
 
   <main class="container">
     <div id="status" class="status-banner" role="status" hidden></div>
+    <div id="acpBanner" class="acp-banner" role="alert" hidden></div>
 
     <div id="content" hidden>
       <!-- Hero atmosférico -->
@@ -70,6 +71,15 @@
           </div>
 
           <div id="riskBadge" class="risk-headline risk-bajo">Riesgo bajo de tormenta</div>
+          <div class="ml-prob-box" id="mlProbBox">
+            <div class="ml-prob-head">
+              <span class="ml-prob-label">Probabilidad ML de tormenta (próx. 3h)</span>
+              <strong id="mlProbValue" class="ml-prob-value">—</strong>
+            </div>
+            <div class="ml-prob-track" aria-hidden="true">
+              <div id="mlProbBar" class="ml-prob-bar" style="width:0%"></div>
+            </div>
+          </div>
           <p id="riskReason" class="risk-reason"></p>
 
           <div class="storm-divider"></div>
@@ -82,6 +92,19 @@
             <button id="jumpPeakBtn" class="btn-link" type="button" hidden>Ver hora pico →</button>
           </div>
         </aside>
+      </section>
+
+      <!-- Observación real SMN (Villa Reynolds) y estado ACP -->
+      <section id="smnCard" class="card smn-card" aria-label="Observación real del SMN" hidden>
+        <div class="smn-head">
+          <div>
+            <p class="eyebrow">Estación oficial · SMN Villa Reynolds (OMM 87448)</p>
+            <h2 id="smnWeatherTitle">Observación real</h2>
+          </div>
+          <span id="smnTimeBadge" class="freshness-pill">—</span>
+        </div>
+        <div id="smnStats" class="smn-stats"></div>
+        <p id="smnAcpNote" class="smn-acp-note"></p>
       </section>
 
       <!-- Tira horizontal de horas -->
@@ -132,6 +155,7 @@
             <h2 id="chartTitle">Temperatura horaria · °C</h2>
           </div>
           <div class="segmented" role="group" aria-label="Variable a graficar">
+            <button type="button" data-kind="probml" aria-pressed="false">Prob. ML</button>
             <button type="button" data-kind="temp" aria-pressed="true">Temp</button>
             <button type="button" data-kind="rain" aria-pressed="false">Lluvia</button>
             <button type="button" data-kind="gust" aria-pressed="false">Ráfagas</button>
@@ -163,6 +187,7 @@
                   <th>Prob.</th>
                   <th>Ráfaga</th>
                   <th>CAPE</th>
+                  <th>Prob. ML (3h)</th>
                   <th>Condición</th>
                   <th>Riesgo tormenta</th>
                 </tr>
