@@ -11,8 +11,6 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
-from databricks.connect import DatabricksSession
-
 TABLE = "clima_vm.bronze.open_meteo_raw"
 ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 FIELDS = (
@@ -37,7 +35,11 @@ PARAMS = {
     "forecast_hours": 48,
     "hourly": ",".join(FIELDS),
 }
-CACHE = Path(__file__).resolve().parents[4] / ".databricks" / "bronze-captures"
+CACHE = (
+    Path(__file__).resolve().parents[4] / ".databricks" / "bronze-captures"
+    if "__file__" in globals()
+    else None
+)
 DDL = """
     ingest_id STRING, product STRING, location_id STRING, endpoint STRING,
     request_params_json STRING, fetched_at_utc TIMESTAMP, run_init_utc TIMESTAMP,
@@ -77,9 +79,13 @@ def validate(raw, params):
     }
 
 
+def in_databricks_job() -> bool:
+    return bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
+
+
 def capture(spark, origin):
     url = ENDPOINT + "?" + urlencode(PARAMS)
-    if origin == "serverless":
+    if origin == "serverless" and not in_databricks_job():
         from pyspark.sql import functions as F
 
         remote_fetch = F.udf(fetch, "struct<fetched:string,raw:string>").asNondeterministic()
@@ -95,16 +101,17 @@ def capture(spark, origin):
         "request_params_json": json.dumps(PARAMS, sort_keys=True),
         "fetched_at_utc": fetched,
         "run_init_utc": None,
-        "extraction_origin": origin,
+        "extraction_origin": "serverless_job" if in_databricks_job() else origin,
         "payload_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
         "payload_json": raw,
     }
-    CACHE.mkdir(parents=True, exist_ok=True)
-    target = CACHE / (record["ingest_id"] + ".json")
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=CACHE, delete=False) as tmp:
-        json.dump(record, tmp, ensure_ascii=False)
-    os.replace(tmp.name, target)
-    print(f"Captura persistida. Para reintentar: --replay {record['ingest_id']}", flush=True)
+    if not in_databricks_job():
+        CACHE.mkdir(parents=True, exist_ok=True)
+        target = CACHE / (record["ingest_id"] + ".json")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=CACHE, delete=False) as tmp:
+            json.dump(record, tmp, ensure_ascii=False)
+        os.replace(tmp.name, target)
+        print(f"Captura persistida. Para reintentar: --replay {record['ingest_id']}", flush=True)
     return record
 
 
@@ -154,7 +161,14 @@ def main():
     options.add_argument("--origin", choices=("local", "serverless"), default="serverless")
     options.add_argument("--replay", type=UUID, help="Reutiliza la misma captura sin consultar la API")
     args = parser.parse_args()
-    spark = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
+    if in_databricks_job():
+        from pyspark.sql import SparkSession
+
+        spark = SparkSession.builder.getOrCreate()
+    else:
+        from databricks.connect import DatabricksSession
+
+        spark = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
         if args.replay:
             record = json.loads((CACHE / f"{args.replay}.json").read_text(encoding="utf-8"))
@@ -164,7 +178,8 @@ def main():
             record = capture(spark, args.origin)
         persist(spark, record)
     finally:
-        spark.stop()
+        if not in_databricks_job():
+            spark.stop()
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@
 
 import argparse
 import json
+import os
 
-from databricks.connect import DatabricksSession
 from pyspark.sql import functions as F
 
 BRONZE = "clima_vm.bronze.open_meteo_raw"
@@ -121,8 +121,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
-    session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
+    in_job = bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
+    if in_job:
+        from pyspark.sql import SparkSession
+
+        session = SparkSession.builder.getOrCreate()
+    else:
+        from databricks.connect import DatabricksSession
+
+        session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
         run(session)
     finally:
-        session.stop()
+        if not in_job:
+            session.stop()

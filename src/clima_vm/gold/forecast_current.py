@@ -1,8 +1,8 @@
 """Publica en Gold el último pronóstico horario vigente de Villa Mercedes con indicador de riesgo de tormenta."""
 
 import argparse
+import os
 
-from databricks.connect import DatabricksSession
 from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
 
@@ -141,8 +141,17 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
+    in_job = bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
+    if in_job:
+        from pyspark.sql import SparkSession
+
+        session = SparkSession.builder.getOrCreate()
+    else:
+        from databricks.connect import DatabricksSession
+
+        session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
         run(session, dry_run=args.dry_run)
     finally:
-        session.stop()
+        if not in_job:
+            session.stop()
