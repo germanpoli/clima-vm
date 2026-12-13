@@ -15,9 +15,9 @@
 | Bronze · observaciones SMN | Verificada | ZIP nacional de 3.197 bytes con 121 filas en el TXT. Una fila de Villa Reynolds del 12/12/2026 a las 17:00 según la fuente. SHA-256 verificado y reintento idempotente. |
 | Silver · primera carga | Verificada | Bronze versión 2. Una captura y 72 filas (24 previas modeladas, 48 pronóstico), cero nulos en las once variables. La fila del 12/12, 09–10 ART, indica 80 % y 13,9 mm pronosticados. |
 | Silver · reejecución | Verificada | Primera MERGE insertó 72 filas. La segunda afectó 0 y conservó las 72. En ambas ejecuciones se confirmó igualdad de filas y valores con Bronze transformada. |
-| Silver · revisión con el usuario | Pendiente | [Consulta y procedimiento de actualización](src/clima_vm/silver/README.md). Revisar antes de avanzar a Gold. |
-| Web local | Implementada | Resumen del día, detalle horario y gráficos de lluvia y ráfagas. Sirve la captura de Bronze desde localhost. |
-| Gold | Pendiente | Revisión de Silver y autorización para definir los productos de consumo. |
+| Silver · revisión con el usuario | Aprobada | [Consulta y procedimiento de actualización](src/clima_vm/silver/README.md). Revisada y aprobada para avanzar a Gold. |
+| Web local | Conectada a Gold | Rediseño claro minimalista servido en `http://127.0.0.1:8765` vía `scripts/serve_weather.py`. Consulta `clima_vm.gold.pronostico_vigente_horario` por SQL Statement Execution API (`databricks-sdk`). |
+| Gold · v1 | Verificada | Tabla Delta `clima_vm.gold.pronostico_vigente_horario` (72 filas vía MERGE). Última captura vigente por hora, `delta_temp_1h`, `delta_presion_1h` y `nivel_riesgo_tormenta`. [Ver Gold](src/clima_vm/gold/README.md). |
 | Históricos y observaciones | Para evaluar | Historical Weather, Historical Forecast y Single Runs. Verificar cobertura de estaciones REM/SMN antes de estimar desempeño local. |
 
 La operación es manual, en serie y de una sola ciudad. El workspace usa Free Edition. Los targets comparten catálogo y esquemas; antes de automatizar se deberá decidir el aislamiento. La revisión histórica del entorno está en `REVISION_DATABRICKS.md`.

@@ -1,139 +1,534 @@
 "use strict";
-const $ = id => document.getElementById(id);
+
+const $ = (id) => document.getElementById(id);
 const TZ = "America/Argentina/San_Luis";
-const hourMs = 3600000;
-const fmt = new Intl.NumberFormat("es-AR", {maximumFractionDigits: 1});
-const localDay = new Intl.DateTimeFormat("sv-SE", {timeZone: TZ, year:"numeric", month:"2-digit", day:"2-digit"});
-const localHour = new Intl.DateTimeFormat("es-AR", {timeZone: TZ, hour:"2-digit", minute:"2-digit", hourCycle:"h23"});
-const localDate = new Intl.DateTimeFormat("es-AR", {timeZone:TZ, weekday:"long", day:"numeric", month:"long", year:"numeric"});
-const n = v => Number.isFinite(v) ? fmt.format(v) : "—";
-const dateOf = day => new Date(day + "T12:00:00Z");
-let capture, all = [], rows = [], selected = 0, kind = "rain";
+const fmt = new Intl.NumberFormat("es-AR", { maximumFractionDigits: 1 });
+const fmtInt = new Intl.NumberFormat("es-AR", { maximumFractionDigits: 0 });
+const dateLabelFmt = new Intl.DateTimeFormat("es-AR", {
+  weekday: "long",
+  day: "numeric",
+  month: "long",
+  year: "numeric",
+  timeZone: "UTC",
+});
+const localDayFmt = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: TZ,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+const localHourFmt = new Intl.DateTimeFormat("es-AR", {
+  timeZone: TZ,
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+const stampFmt = new Intl.DateTimeFormat("es-AR", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+  timeZone: TZ,
+});
 
-function points(data) {
-    const h = data.forecast.hourly;
-    if (data.forecast.utc_offset_seconds !== 0) throw Error("Se esperaba la captura en UTC");
-    return h.time.map((time, i) => {
-        const end = new Date(time + "Z");
-        const start = new Date(+end - hourMs);
-        return {end, day:localDay.format(end), hour:localHour.format(end), start:localHour.format(start),
-            intervalDay:localDay.format(start), temp:h.temperature_2m[i], rain:h.precipitation[i],
-            prob:h.precipitation_probability[i], gust:h.wind_gusts_10m[i], wind:h.wind_speed_10m[i],
-            code:h.weather_code[i], past:i < data.request.past_hours};
-    });
+const WMO_LABELS = {
+  0: "Despejado",
+  1: "Mayormente despejado",
+  2: "Parcialmente nublado",
+  3: "Nublado",
+  45: "Niebla",
+  48: "Niebla con escarcha",
+  51: "Llovizna leve",
+  53: "Llovizna moderada",
+  55: "Llovizna intensa",
+  61: "Lluvia leve",
+  63: "Lluvia moderada",
+  65: "Lluvia fuerte",
+  80: "Chaparrón leve",
+  81: "Chaparrón moderado",
+  82: "Chaparrón fuerte",
+  95: "Tormenta eléctrica",
+  96: "Tormenta con granizo leve",
+  99: "Tormenta con granizo fuerte",
+};
+
+const RISK_ORDER = { bajo: 0, moderado: 1, alto: 2 };
+const CHART_META = {
+  temp: { title: "Temperatura horaria · °C", key: "temperatura_c", color: "#2563eb", type: "area" },
+  rain: { title: "Precipitación horaria · mm", key: "precipitacion_mm", color: "#0284c7", type: "bar" },
+  gust: { title: "Ráfagas máximas · km/h", key: "rafaga_kmh", color: "#0d9488", type: "line" },
+  cape: { title: "Energía convectiva (CAPE) · J/kg", key: "cape_j_kg", color: "#7c3aed", type: "line" },
+  dpres: { title: "Variación de presión (1h) · hPa", key: "delta_presion_1h", color: "#2563eb", type: "delta" },
+};
+
+let allRows = [];
+let dayRows = [];
+let selected = 0;
+let kind = "temp";
+
+const n = (v) => (Number.isFinite(v) ? fmt.format(v) : "—");
+const nInt = (v) => (Number.isFinite(v) ? fmtInt.format(v) : "—");
+const signed = (v, unit = "") => {
+  if (!Number.isFinite(v)) return "—";
+  return `${v > 0 ? "+" : ""}${fmt.format(v)}${unit ? " " + unit : ""}`;
+};
+const wmoText = (code) => (code in WMO_LABELS ? WMO_LABELS[code] : `Código WMO ${code ?? "—"}`);
+
+function parseUtc(raw) {
+  if (!raw) return null;
+  const iso = String(raw).trim().replace(" ", "T");
+  return new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
 }
 
-function peak(list,key) {
-    return list.filter(r=>Number.isFinite(r[key])).reduce((best,r)=>!best||r[key]>best[key]?r:best,null);
+function weatherSvg(code, hourStr, size = 44) {
+  const hr = parseInt(hourStr, 10);
+  const night = hr < 6 || hr >= 21;
+  const stroke = 'stroke-linecap="round" stroke-linejoin="round"';
+
+  if (code >= 95) {
+    return `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none">
+      <path d="M14 29h21a7 7 0 0 0 1-13.9A10 10 0 0 0 16.5 13 8 8 0 0 0 14 29Z" fill="#cbd5e1" stroke="#64748b" stroke-width="2" ${stroke}/>
+      <path d="M25 27l-5 8h5l-3 8 9-10h-5l3-6Z" fill="#f59e0b" stroke="#d97706" stroke-width="1.5" ${stroke}/>
+    </svg>`;
+  }
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+    return `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none">
+      <path d="M14 28h21a7 7 0 0 0 1-13.9A10 10 0 0 0 16.5 12 8 8 0 0 0 14 28Z" fill="#dbeafe" stroke="#64748b" stroke-width="2" ${stroke}/>
+      <path d="M18 33l-2 5M25 33l-2 6M32 33l-2 5" stroke="#0284c7" stroke-width="2.4" ${stroke}/>
+    </svg>`;
+  }
+  if (code === 3 || code === 45 || code === 48) {
+    return `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none">
+      <path d="M13 31h22a7.5 7.5 0 0 0 1-14.9A10.5 10.5 0 0 0 16 14a8.5 8.5 0 0 0-3 17Z" fill="#e2e8f0" stroke="#64748b" stroke-width="2" ${stroke}/>
+    </svg>`;
+  }
+  if (code === 1 || code === 2) {
+    const orb = night
+      ? `<path d="M29 11a8 8 0 1 0 8 8 6.5 6.5 0 0 1-8-8Z" fill="#93c5fd" stroke="#3b82f6" stroke-width="1.8"/>`
+      : `<circle cx="30" cy="17" r="7" fill="#fde047" stroke="#eab308" stroke-width="1.8"/>`;
+    return `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none">
+      ${orb}
+      <path d="M13 33h20a6.5 6.5 0 0 0 .8-12.9A9 9 0 0 0 16 18.5 7.5 7.5 0 0 0 13 33Z" fill="#ffffff" stroke="#64748b" stroke-width="2" ${stroke}/>
+    </svg>`;
+  }
+  if (night) {
+    return `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none">
+      <path d="M28 11a12 12 0 1 0 10 18 9.5 9.5 0 0 1-10-18Z" fill="#bfdbfe" stroke="#2563eb" stroke-width="2" ${stroke}/>
+    </svg>`;
+  }
+  return `<svg viewBox="0 0 48 48" width="${size}" height="${size}" fill="none">
+    <circle cx="24" cy="24" r="9" fill="#fde047" stroke="#eab308" stroke-width="2"/>
+    <path d="M24 7v4M24 37v4M7 24h4M37 24h4M12 12l3 3M33 33l3 3M36 12l-3 3M15 33l-3 3" stroke="#eab308" stroke-width="2.2" ${stroke}/>
+  </svg>`;
 }
-function units(v,unit) { return n(v) + " " + unit; }
+
+function explainRisk(r) {
+  const reasons = [];
+  if (r.codigo_tiempo_wmo >= 95) reasons.push(`código de tormenta (${wmoText(r.codigo_tiempo_wmo)})`);
+  else if (r.codigo_tiempo_wmo >= 80) reasons.push(wmoText(r.codigo_tiempo_wmo).toLowerCase());
+  if (r.cape_j_kg >= 1500) reasons.push(`CAPE muy alto (${nInt(r.cape_j_kg)} J/kg)`);
+  else if (r.cape_j_kg >= 800) reasons.push(`CAPE elevado (${nInt(r.cape_j_kg)} J/kg)`);
+  if (r.prob_precipitacion_pct >= 70) reasons.push(`${nInt(r.prob_precipitacion_pct)}% prob. de lluvia`);
+  if (r.rafaga_kmh >= 35) reasons.push(`ráfagas de ${n(r.rafaga_kmh)} km/h`);
+  if (r.precipitacion_mm >= 5) reasons.push(`${n(r.precipitacion_mm)} mm previstos`);
+
+  if (!reasons.length) return "Sin señales convectivas fuertes ni ráfagas intensas para esta hora.";
+  return `Motivo: ${reasons.join(" · ")}.`;
+}
+
+function normalizeRow(r) {
+  const clean = String(r.hora_valida_local).replace("T", " ");
+  const [day, timePart = "00:00:00"] = clean.split(" ");
+  const hour = timePart.slice(0, 5);
+  return { ...r, day, hour };
+}
+
+function peakBy(list, key) {
+  return list.filter((r) => Number.isFinite(r[key])).reduce((a, b) => (!a || b[key] > a[key] ? b : a), null);
+}
+
+function minBy(list, key) {
+  return list.filter((r) => Number.isFinite(r[key])).reduce((a, b) => (!a || b[key] < a[key] ? b : a), null);
+}
+
+function formatDayName(day) {
+  const text = dateLabelFmt.format(new Date(`${day}T12:00:00Z`));
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function currentLocalDayAndHour() {
+  const now = new Date();
+  return { day: localDayFmt.format(now), hour: `${localHourFmt.format(now).padStart(2, "0")}:00` };
+}
+
 function renderDay() {
-    const day = $("day").value;
-    rows = all.filter(r=>r.day===day);
-    const intervals = all.filter(r=>r.intervalDay===day);
-    const temperatures = rows.map(r=>r.temp).filter(Number.isFinite);
-    const mm = intervals.map(r=>r.rain).filter(Number.isFinite);
-    const gust = peak(intervals,"gust");
-    const storms = intervals.filter(r=>[95,96,99].includes(r.code));
-    const today = localDay.format(new Date())===day;
-    $("heroDate").textContent = (today?"HOY · ":"") + localDate.format(dateOf(day)).toLocaleUpperCase("es");
-    $("max").innerHTML = n(temperatures.length?Math.max(...temperatures):null) + " <small>°C</small>";
-    $("min").textContent = "Máxima prevista · mínima " + units(temperatures.length?Math.min(...temperatures):null,"°C");
-    $("rain").innerHTML = n(mm.length?mm.reduce((a,b)=>a+b,0):null) + " <small>mm</small>";
-    $("rainNote").textContent = "Acumulado previsto · " + mm.length + " de 24 horas";
-    $("gust").innerHTML = n(gust?.gust) + " <small>km/h</small>";
-    $("gustNote").textContent = gust ? "Prevista entre " + gust.start + " y " + gust.hour : "Sin dato";
-    $("storm").textContent = storms.length ? "Prevista" : intervals.length && intervals.every(r=>Number.isFinite(r.code)) ? "Sin señal" : "Sin dato";
-    $("stormNote").textContent = storms.length ? "Señal del modelo en " + storms.length + " h" : "Según los códigos horarios disponibles";
-    $("rows").replaceChildren(...rows.map(r=>{
-        const tr = document.createElement("tr");
-        [r.hour,units(r.temp,"°C"),units(r.rain,"mm"),units(r.prob,"%"),units(r.gust,"km/h"),
-         r.past?"Previa modelada":"Pronóstico"].forEach(v=>{const td=document.createElement("td");td.textContent=v;tr.append(td);});
-        return tr;
-    }));
-    selected = Math.max(0, rows.indexOf(peak(rows,kind)));
-    $("hour").max = rows.length-1;
-    renderHour();
+  const day = $("day").value;
+  dayRows = allRows.filter((r) => r.day === day);
+  if (!dayRows.length) return;
+
+  const { day: todayStr, hour: nowHourStr } = currentLocalDayAndHour();
+  const isToday = day === todayStr;
+
+  const rainSum = dayRows.reduce((acc, r) => acc + (Number.isFinite(r.precipitacion_mm) ? r.precipitacion_mm : 0), 0);
+  const maxProb = peakBy(dayRows, "prob_precipitacion_pct");
+  const maxGust = peakBy(dayRows, "rafaga_kmh");
+  const maxCape = peakBy(dayRows, "cape_j_kg");
+  const minDpres = minBy(dayRows, "delta_presion_1h");
+
+  $("heroDate").textContent = (isToday ? "Hoy · " : "") + formatDayName(day);
+
+  $("kpiRain").innerHTML = `${n(rainSum)} <small>mm</small>`;
+  $("kpiRainNote").textContent = maxProb
+    ? `Prob. máx. ${nInt(maxProb.prob_precipitacion_pct)}% (${maxProb.hour})`
+    : "Sin datos";
+
+  $("kpiGust").innerHTML = `${n(maxGust?.rafaga_kmh)} <small>km/h</small>`;
+  $("kpiGustNote").textContent = maxGust ? `Pico previsto a las ${maxGust.hour} h` : "Sin datos";
+
+  $("kpiCape").innerHTML = `${nInt(maxCape?.cape_j_kg)} <small>J/kg</small>`;
+  $("kpiCapeNote").textContent = maxCape ? `Máximo a las ${maxCape.hour} h` : "Sin datos";
+
+  $("kpiPres").innerHTML = `${signed(minDpres?.delta_presion_1h)} <small>hPa</small>`;
+  $("kpiPresNote").textContent = minDpres ? `Mayor caída en 1h a las ${minDpres.hour} h` : "Sin datos";
+
+  // Pico de riesgo del día
+  const worstRow = dayRows.reduce((best, r) => {
+    if (!best) return r;
+    const diff = RISK_ORDER[r.nivel_riesgo_tormenta] - RISK_ORDER[best.nivel_riesgo_tormenta];
+    if (diff !== 0) return diff > 0 ? r : best;
+    return (r.cape_j_kg || 0) > (best.cape_j_kg || 0) ? r : best;
+  }, null);
+
+  const highCount = dayRows.filter((r) => r.nivel_riesgo_tormenta === "alto").length;
+  $("dayPeakText").textContent = worstRow
+    ? `Riesgo ${worstRow.nivel_riesgo_tormenta} a las ${worstRow.hour} h${highCount > 1 ? ` (${highCount} h en alto)` : ""}`
+    : "Sin datos";
+
+  const jumpBtn = $("jumpPeakBtn");
+  const worstIdx = dayRows.indexOf(worstRow);
+  jumpBtn.hidden = worstIdx < 0;
+  jumpBtn.onclick = () => {
+    selected = worstIdx;
+    renderHour(true);
+  };
+
+  // Tira horizontal de horas
+  $("hourlyStrip").replaceChildren(
+    ...dayRows.map((r, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "hour-pill" + (isToday && r.hour === nowHourStr ? " is-now" : "");
+      btn.setAttribute("role", "option");
+      btn.dataset.idx = String(i);
+      const probLabel = r.prob_precipitacion_pct >= 15 ? `${nInt(r.prob_precipitacion_pct)}%` : "";
+      btn.innerHTML = `
+        <span class="hp-time">${isToday && r.hour === nowHourStr ? "Ahora" : r.hour.slice(0, 2) + "h"}</span>
+        ${weatherSvg(r.codigo_tiempo_wmo, r.hour, 30)}
+        <span class="hp-temp">${nInt(r.temperatura_c)}°</span>
+        <span class="hp-prob">${probLabel}</span>
+        <i class="dot dot-${r.nivel_riesgo_tormenta}" title="Riesgo ${r.nivel_riesgo_tormenta} de tormenta"></i>
+      `;
+      btn.addEventListener("click", () => {
+        selected = i;
+        renderHour(false);
+      });
+      return btn;
+    })
+  );
+
+  // Tabla completa
+  $("rows").replaceChildren(
+    ...dayRows.map((r) => {
+      const tr = document.createElement("tr");
+      [
+        r.hour,
+        `${n(r.temperatura_c)} °C (${signed(r.delta_temp_1h)})`,
+        `${n(r.presion_nivel_mar_hpa)} hPa (${signed(r.delta_presion_1h)})`,
+        `${nInt(r.humedad_relativa_pct)} %`,
+        `${n(r.precipitacion_mm)} mm`,
+        `${nInt(r.prob_precipitacion_pct)} %`,
+        `${n(r.rafaga_kmh)} km/h`,
+        `${nInt(r.cape_j_kg)}`,
+        wmoText(r.codigo_tiempo_wmo),
+      ].forEach((val) => {
+        const td = document.createElement("td");
+        td.textContent = val;
+        tr.append(td);
+      });
+      const tdRisk = document.createElement("td");
+      tdRisk.innerHTML = `<span class="pill-sm risk-${r.nivel_riesgo_tormenta}">${r.nivel_riesgo_tormenta}</span>`;
+      tr.append(tdRisk);
+      return tr;
+    })
+  );
+
+  // Seleccionar la hora ACTUAL si estamos viendo hoy; si no, la hora de mayor riesgo o mediodía
+  if (isToday) {
+    const nowIdx = dayRows.findIndex((r) => r.hour === nowHourStr);
+    selected = nowIdx >= 0 ? nowIdx : dayRows.length - 1;
+  } else {
+    selected = worstIdx >= 0 ? worstIdx : Math.min(12, dayRows.length - 1);
+  }
+  renderHour(true);
 }
 
-function renderHour() {
-    const r = rows[selected];
-    $("hour").value = selected;
-    const mode = kind==="rain" ? "Precipitación por hora · mm" : "Ráfaga máxima por hora · km/h";
-    $("measure").textContent = mode;
-    $("hourDetail").innerHTML = '<p class="hourTitle"><b>'+r.start+'–'+r.hour+' ART</b><small>'+
-        (r.past?"Hora previa modelada":"Pronóstico de la captura")+'</small></p><div class="readings">'+
-        [["Lluvia",units(r.rain,"mm")],["Prob. de lluvia",units(r.prob,"%")],["Ráfaga",units(r.gust,"km/h")],["Temperatura al cierre",units(r.temp,"°C")]]
-        .map(([k,v])=>'<span>'+k+'<b>'+v+'</b></span>').join("")+'</div>';
-    draw($("tempChart"),"temp","#a5eac8");
-    draw($("detailChart"),kind,kind==="rain"?"#88cbee":"#a5eac8");
+function renderHour(scrollStrip = false) {
+  const r = dayRows[selected];
+  if (!r) return;
+
+  const { day: todayStr, hour: nowHourStr } = currentLocalDayAndHour();
+  const isNow = r.day === todayStr && r.hour === nowHourStr;
+  const temps = dayRows.map((x) => x.temperatura_c).filter(Number.isFinite);
+  const maxT = temps.length ? Math.max(...temps) : null;
+  const minT = temps.length ? Math.min(...temps) : null;
+
+  $("heroIcon").innerHTML = weatherSvg(r.codigo_tiempo_wmo, r.hour, 54);
+  $("nowTag").textContent = isNow ? `Ahora · ${r.hour} ART` : `Hora seleccionada · ${r.hour} ART`;
+  $("heroTemp").innerHTML = `${n(r.temperatura_c)}<small>°C</small>`;
+  $("heroCondition").textContent = wmoText(r.codigo_tiempo_wmo);
+
+  $("heroStats").innerHTML = `
+    <span>Máx <b>${n(maxT)}°</b></span>
+    <span>Mín <b>${n(minT)}°</b></span>
+    <span>Humedad <b>${nInt(r.humedad_relativa_pct)}%</b></span>
+    <span>Viento <b>${n(r.viento_kmh)} km/h</b></span>
+    <span>Lluvia <b>${n(r.precipitacion_mm)} mm</b> (${nInt(r.prob_precipitacion_pct)}%)</span>
+  `;
+
+  $("stormHourTag").textContent = isNow ? `Ahora (${r.hour})` : `${r.hour} ART`;
+  const badge = $("riskBadge");
+  badge.className = `risk-headline risk-${r.nivel_riesgo_tormenta}`;
+  badge.textContent = `Riesgo ${r.nivel_riesgo_tormenta} de tormenta`;
+  $("riskReason").textContent = explainRisk(r);
+
+  // Marcar selección en tira horizontal
+  const pills = $("hourlyStrip").querySelectorAll(".hour-pill");
+  pills.forEach((p, idx) => p.setAttribute("aria-selected", String(idx === selected)));
+  if (scrollStrip && pills[selected]) {
+    pills[selected].scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  }
+
+  // Lecturas detalladas de la hora
+  const readings = [
+    ["Temperatura", `${n(r.temperatura_c)} °C (${signed(r.delta_temp_1h)})`],
+    ["Presión", `${n(r.presion_nivel_mar_hpa)} hPa (${signed(r.delta_presion_1h)})`],
+    ["Lluvia / Prob.", `${n(r.precipitacion_mm)} mm · ${nInt(r.prob_precipitacion_pct)}%`],
+    ["Ráfagas / Viento", `${n(r.rafaga_kmh)} / ${n(r.viento_kmh)} km/h`],
+    ["CAPE", `${nInt(r.cape_j_kg)} J/kg`],
+    ["Punto de rocío", `${n(r.punto_rocio_c)} °C`],
+  ];
+  $("hourDetail").innerHTML = readings
+    .map(([label, val]) => `<div class="reading"><span>${label}</span><b>${val}</b></div>`)
+    .join("");
+
+  const meta = CHART_META[kind];
+  $("chartTitle").textContent = meta.title;
+  drawDetailChart($("detailChart"), meta);
 }
 
-function draw(canvas,key,color) {
-    const w=canvas.clientWidth, h=canvas.clientHeight;
-    if(!w||!h||!rows.length) return;
-    const dpr=window.devicePixelRatio||1;
-    canvas.width=Math.round(w*dpr); canvas.height=Math.round(h*dpr);
-    const c=canvas.getContext("2d");
-    c.scale(dpr,dpr);
-    const left=32, right=w-18, top=16, bottom=h-24;
-    const vals=rows.map(r=>r[key]).filter(Number.isFinite);
-    if(!vals.length) {c.fillStyle="#acbdbe";c.fillText("Sin datos",left,25);return;}
-    const low=key==="temp"?Math.floor(Math.min(...vals)/5)*5:0;
-    const high=Math.max(low+1, Math.ceil(Math.max(...vals)/(key==="rain"?2:5))*(key==="rain"?2:5));
-    const x=i=>left+(right-left)*(i+.5)/rows.length;
-    const y=v=>bottom-(bottom-top)*(v-low)/(high-low);
-    c.font='11px "Segoe UI", sans-serif';c.textAlign="right";
-    for(let i=0;i<=2;i++){
-        const v=low+(high-low)*i/2;
-        c.fillStyle="#a9baba";c.fillText(n(v),left-6,y(v)+3);
-        c.strokeStyle="#34494d";c.lineWidth=1;c.beginPath();c.moveTo(left,y(v));c.lineTo(right,y(v));c.stroke();
+function drawDetailChart(canvas, meta) {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (!w || !h || !dayRows.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const left = 44, right = w - 16, top = 16, bottom = h - 26;
+  const vals = dayRows.map((r) => r[meta.key]).filter(Number.isFinite);
+  if (!vals.length) return;
+
+  let low, high;
+  if (meta.type === "area") {
+    low = Math.floor((Math.min(...vals) - 1) / 2) * 2;
+    high = Math.ceil((Math.max(...vals) + 1) / 2) * 2;
+  } else if (meta.type === "delta") {
+    low = Math.min(-1, Math.floor(Math.min(...vals) * 2) / 2);
+    high = Math.max(1, Math.ceil(Math.max(...vals) * 2) / 2);
+  } else {
+    low = 0;
+    high = Math.max(1, Math.ceil(Math.max(...vals) * 1.15));
+  }
+
+  const x = (i) => left + ((right - left) * (i + 0.5)) / dayRows.length;
+  const y = (v) => bottom - ((bottom - top) * (v - low)) / Math.max(0.1, high - low);
+
+  ctx.font = '11px "Segoe UI", sans-serif';
+  ctx.textAlign = "right";
+  const ticks = meta.type === "delta" ? [low, 0, high] : [low, (low + high) / 2, high];
+  for (const v of ticks) {
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(n(v), left - 8, y(v) + 4);
+    ctx.strokeStyle = v === 0 && meta.type === "delta" ? "#cbd5e1" : "#e4ecf5";
+    ctx.lineWidth = v === 0 && meta.type === "delta" ? 1.4 : 1;
+    ctx.beginPath();
+    ctx.moveTo(left, y(v));
+    ctx.lineTo(right, y(v));
+    ctx.stroke();
+  }
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#94a3b8";
+  dayRows.forEach((r, i) => {
+    if (i === 0 || i === dayRows.length - 1 || i % 3 === 0) {
+      ctx.fillText(`${r.hour.slice(0, 2)}h`, x(i), h - 6);
     }
-    c.textAlign="center";
-    const ticks = new Set([0,...rows.map((r,i)=>i).filter(i=>i>0&&i<rows.length-2&&i%6===0),rows.length-1]);
-    for(const i of ticks){c.fillStyle="#afbfbe";c.fillText(rows[i].hour.slice(0,2)+" h",x(i),h-5);}
-    if(key==="rain"){
-        const bw=Math.max(2,(right-left)/rows.length*.65);
-        rows.forEach((r,i)=>{if(Number.isFinite(r.rain)){c.fillStyle=i===selected?"#d5eeff":color;c.fillRect(x(i)-bw/2,y(r.rain),bw,bottom-y(r.rain));}});
-    }else{
-        c.strokeStyle=color;c.lineWidth=2.5;c.lineJoin="round";c.beginPath();
-        let linked=false;
-        rows.forEach((r,i)=>{if(!Number.isFinite(r[key])){linked=false;return;}if(linked)c.lineTo(x(i),y(r[key]));else c.moveTo(x(i),y(r[key]));linked=true;});
-        c.stroke();
+  });
+
+  if (meta.type === "bar" || meta.type === "delta") {
+    const bw = Math.max(5, ((right - left) / dayRows.length) * 0.55);
+    const zeroY = y(0);
+    dayRows.forEach((r, i) => {
+      const v = r[meta.key];
+      if (!Number.isFinite(v)) return;
+      const topY = v >= 0 ? y(v) : zeroY;
+      const barH = Math.max(1.5, Math.abs(y(v) - zeroY));
+      const base = meta.type === "delta" ? (v < 0 ? "#dc2626" : "#0d9488") : meta.color;
+      ctx.fillStyle = i === selected ? base : `${base}78`;
+      ctx.fillRect(x(i) - bw / 2, topY, bw, barH);
+    });
+  } else {
+    if (meta.type === "area") {
+      const grad = ctx.createLinearGradient(0, top, 0, bottom);
+      grad.addColorStop(0, "rgba(37, 99, 235, 0.18)");
+      grad.addColorStop(1, "rgba(37, 99, 235, 0.0)");
+      ctx.beginPath();
+      dayRows.forEach((r, i) => (i === 0 ? ctx.moveTo(x(i), y(r[meta.key])) : ctx.lineTo(x(i), y(r[meta.key]))));
+      ctx.lineTo(x(dayRows.length - 1), bottom);
+      ctx.lineTo(x(0), bottom);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
     }
-    if(key!=="temp"){
-        c.strokeStyle="#d0ded9";c.setLineDash([3,4]);c.beginPath();c.moveTo(x(selected),top);c.lineTo(x(selected),bottom);c.stroke();c.setLineDash([]);
-        if(Number.isFinite(rows[selected][key])){c.fillStyle="#f0f5f2";c.beginPath();c.arc(x(selected),y(rows[selected][key]),4,0,Math.PI*2);c.fill();}
-    }
+    ctx.strokeStyle = meta.color;
+    ctx.lineWidth = 2.6;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    let linked = false;
+    dayRows.forEach((r, i) => {
+      const v = r[meta.key];
+      if (!Number.isFinite(v)) {
+        linked = false;
+        return;
+      }
+      if (linked) ctx.lineTo(x(i), y(v));
+      else ctx.moveTo(x(i), y(v));
+      linked = true;
+    });
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = "#94a3b8";
+  ctx.setLineDash([3, 4]);
+  ctx.beginPath();
+  ctx.moveTo(x(selected), top);
+  ctx.lineTo(x(selected), bottom);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const selVal = dayRows[selected]?.[meta.key];
+  if (Number.isFinite(selVal)) {
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = meta.color;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(x(selected), y(selVal), 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
 }
 
-async function start() {
-    const response = await fetch("/api/capture",{cache:"no-store"});
-    if(!response.ok) throw Error("No se pudo abrir la captura Bronze.");
-    capture = await response.json();
-    all = points(capture);
-    const days=[...new Set(all.map(r=>r.day))];
-    const today=localDay.format(new Date());
-    const complete=days.filter(d=>all.filter(r=>r.day===d).length===24 && all.filter(r=>r.intervalDay===d).length===24);
-    // El primer día completo posterior a la descarga conserva las 24 h de pronóstico.
-    const initial = complete.includes(today)?today:complete.find(d=>d>localDay.format(new Date(capture.fetched_at_utc)))||complete[0]||days[0];
-    for(const d of days){const o=new Option(localDate.format(dateOf(d)),d);$("day").add(o);}
-    $("day").value=initial;
-    const fetched=new Date(capture.fetched_at_utc);
-    const stamp=localDate.format(fetched)+" a las "+localHour.format(fetched)+" ART";
-    $("status").textContent="Pronóstico de Open-Meteo · Captura del "+stamp;
-    $("origin").textContent="Open-Meteo Forecast · modelo solicitado: "+capture.request.models+
-        ". Captura del "+stamp+". Punto solicitado: "+capture.request.latitude+", "+capture.request.longitude+
-        ". Grilla del modelo: "+capture.forecast.latitude.toFixed(3)+", "+capture.forecast.longitude.toFixed(3)+".";
-    $("content").hidden=false; renderDay();
-    $("day").addEventListener("change",renderDay);
-    $("hour").addEventListener("input",e=>{selected=Number(e.target.value);renderHour();});
-    document.querySelectorAll("[data-kind]").forEach(b=>b.addEventListener("click",()=>{
-        kind=b.dataset.kind;document.querySelectorAll("[data-kind]").forEach(v=>v.setAttribute("aria-pressed",String(v===b)));renderHour();
-    }));
-    const chart=$("detailChart");
-    chart.addEventListener("click",e=>{const width=chart.clientWidth;selected=Math.max(0,Math.min(rows.length-1,Math.floor((e.clientX-chart.getBoundingClientRect().left-32)/(width-50)*rows.length)));renderHour();});
-    chart.addEventListener("keydown",e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();selected=Math.max(0,Math.min(rows.length-1,selected+(e.key==="ArrowRight"?1:-1)));renderHour();}});
-    new ResizeObserver(()=>{draw($("tempChart"),"temp","#a5eac8");draw(chart,kind,kind==="rain"?"#88cbee":"#a5eac8");}).observe($("content"));
+function updateFreshness(captureDate) {
+  const pill = $("freshnessPill");
+  if (!captureDate) {
+    pill.textContent = "Sin fecha de captura";
+    pill.className = "freshness-pill";
+    return;
+  }
+  const mins = Math.max(0, Math.round((Date.now() - captureDate.getTime()) / 60000));
+  if (mins < 60) {
+    pill.textContent = mins <= 2 ? "Actualizado recién" : `Captura de hace ${mins} min`;
+    pill.className = "freshness-pill fresh";
+  } else {
+    const hrs = Math.round(mins / 60);
+    pill.textContent = `Captura de hace ${hrs} h`;
+    pill.className = hrs <= 3 ? "freshness-pill fresh" : "freshness-pill stale";
+  }
 }
-start().catch(()=>{$("status").textContent="No se pudo cargar la captura. Verificá el servidor local y los archivos de Bronze.";});
+
+async function loadGold(refresh = false) {
+  const btn = $("refreshBtn");
+  btn.disabled = true;
+  $("status").hidden = true;
+
+  try {
+    const res = await fetch(`/api/gold${refresh ? "?refresh=1" : ""}`, { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Error al consultar /api/gold");
+
+    allRows = data.rows.map(normalizeRow);
+    const days = [...new Set(allRows.map((r) => r.day))];
+    const prevDay = $("day").value;
+    const { day: todayStr } = currentLocalDayAndHour();
+    $("day").replaceChildren(...days.map((d) => new Option(formatDayName(d), d)));
+
+    const initial = days.includes(prevDay) ? prevDay : days.includes(todayStr) ? todayStr : days[0];
+    $("day").value = initial;
+
+    const src = data.source;
+    const captureDate = parseUtc(src.latest_capture_utc);
+    const loadedDate = parseUtc(src.loaded_at_utc);
+    updateFreshness(captureDate);
+
+    $("originMeta").textContent = `Databricks · ${src.table} (${src.row_count} filas) vía ${src.warehouse_name}. Última captura Open-Meteo: ${
+      captureDate ? stampFmt.format(captureDate) + " ART" : "—"
+    }.`;
+    $("refreshMeta").textContent = `Leído desde Gold: ${loadedDate ? stampFmt.format(loadedDate) + " ART" : "—"}`;
+
+    $("content").hidden = false;
+    renderDay();
+  } catch (err) {
+    $("status").hidden = false;
+    $("status").textContent = `No se pudo leer Databricks Gold: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function bindEvents() {
+  $("day").addEventListener("change", renderDay);
+  $("refreshBtn").addEventListener("click", () => loadGold(true));
+
+  document.querySelectorAll("[data-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      kind = btn.dataset.kind;
+      document.querySelectorAll("[data-kind]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+      renderHour(false);
+    });
+  });
+
+  const chart = $("detailChart");
+  chart.addEventListener("click", (e) => {
+    const rect = chart.getBoundingClientRect();
+    const idx = Math.floor(((e.clientX - rect.left - 44) / Math.max(1, chart.clientWidth - 60)) * dayRows.length);
+    selected = Math.max(0, Math.min(dayRows.length - 1, idx));
+    renderHour(true);
+  });
+  chart.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      selected = Math.max(0, Math.min(dayRows.length - 1, selected + (e.key === "ArrowRight" ? 1 : -1)));
+      renderHour(true);
+    }
+  });
+
+  new ResizeObserver(() => {
+    if (dayRows.length) drawDetailChart($("detailChart"), CHART_META[kind]);
+  }).observe($("content"));
+}
+
+bindEvents();
+loadGold(false);
