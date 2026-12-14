@@ -1,0 +1,21 @@
+# Entrenamiento manual (serverless) del modelo probabilístico v2 (@challenger) en MLflow + Unity Catalog.
+resources:
+  jobs:
+    clima_vm_train_storm_v2:
+      name: "[${bundle.target}] Clima VM · ML Tormentas 3h v2 (@challenger)"
+      description: Entrena y compara modelos v2 con 37 features físicas, TimeSeriesSplit y ensamble calibrado, registrando el ganador como @challenger en Unity Catalog.
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        pipeline: ml_storm_v2
+      tasks:
+        - task_key: train_storm_v2
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/ml/train_storm_v2.py
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

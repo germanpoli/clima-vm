@@ -39,6 +39,13 @@ resources:
           environment_key: default
           spark_python_task:
             python_file: ../src/clima_vm/silver/smn_acp.py
+        - task_key: gold_evaluacion_vivo
+          depends_on:
+            - task_key: silver_smn_observaciones
+            - task_key: silver_smn_acp
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/gold/live_evaluation.py
       environments:
         - environment_key: default
           spec:

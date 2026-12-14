@@ -1,0 +1,21 @@
+# Entrenamiento manual (serverless) del modelo Roca v3 (CIN, Lifted Index, Showers, Cold Pool) en MLflow + Unity Catalog.
+resources:
+  jobs:
+    clima_vm_train_roca_v3:
+      name: "[${bundle.target}] Clima VM · Roca v3 (CIN + LI + Showers)"
+      description: Entrena y compara modelos probabilísticos Roca v3 con CIN, Lifted Index, Showers, nubosidad y cold pool, registrando el ganador como clima_vm.gold.roca_tormentas_3h (@challenger).
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        pipeline: roca_v3
+      tasks:
+        - task_key: train_roca_v3
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/clima_vm/ml/train_roca_v3.py
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

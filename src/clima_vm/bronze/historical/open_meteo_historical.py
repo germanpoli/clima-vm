@@ -15,7 +15,9 @@ LATITUDE = -33.67571
 LONGITUDE = -65.45783
 HOURLY_VARS = (
     "temperature_2m,relative_humidity_2m,dew_point_2m,pressure_msl,"
-    "precipitation,weather_code,cape,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
+    "precipitation,rain,showers,weather_code,cape,convective_inhibition,lifted_index,"
+    "vapour_pressure_deficit,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,"
+    "wind_speed_10m,wind_direction_10m,wind_gusts_10m"
 )
 SCHEMA = """
     chunk_id STRING,

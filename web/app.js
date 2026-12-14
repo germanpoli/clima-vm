@@ -55,7 +55,7 @@ const WMO_LABELS = {
 
 const RISK_ORDER = { bajo: 0, moderado: 1, alto: 2 };
 const CHART_META = {
-  probml: { title: "Probabilidad ML de tormenta (próx. 3h) · %", key: "prob_tormenta_3h_pct", color: "#dc2626", type: "bar", fixedMax: 100 },
+  probml: { title: "Probabilidad Roca (próx. 3h) · %", key: "prob_tormenta_3h_pct", color: "#dc2626", type: "bar", fixedMax: 100 },
   temp: { title: "Temperatura horaria · °C", key: "temperatura_c", color: "#2563eb", type: "area" },
   rain: { title: "Precipitación horaria · mm", key: "precipitacion_mm", color: "#0284c7", type: "bar" },
   gust: { title: "Ráfagas máximas · km/h", key: "rafaga_kmh", color: "#0d9488", type: "line" },
@@ -63,10 +63,21 @@ const CHART_META = {
   dpres: { title: "Variación de presión (1h) · hPa", key: "delta_presion_1h", color: "#2563eb", type: "delta" },
 };
 
+const LOCAL_ZONES = [
+  { id: "centro", name: "Villa Mercedes · Centro", short: "Centro", lat: -33.67571, lon: -65.45783, desc: "Casco céntrico de Villa Mercedes" },
+  { id: "ribera", name: "Barrio La Ribera", short: "La Ribera", lat: -33.7045, lon: -65.4215, desc: "Zona sureste · margen del Río Quinto" },
+  { id: "reynolds", name: "Villa Reynolds · SMN", short: "Villa Reynolds", lat: -33.7297, lon: -65.3878, desc: "Estación oficial SMN (OMM 87448)" },
+];
+
 let allRows = [];
 let dayRows = [];
+let lastPayload = null;
 let selected = 0;
-let kind = "temp";
+let kind = "probml";
+let viewMode = localStorage.getItem("clima_vm_mode") === "tecnico" ? "tecnico" : "vecino";
+let stormMap = null;
+let mapLayerGroup = null;
+let zoneMarkers = {};
 
 const n = (v) => (Number.isFinite(v) ? fmt.format(v) : "—");
 const nInt = (v) => (Number.isFinite(v) ? fmtInt.format(v) : "—");
@@ -304,15 +315,33 @@ function renderHour(scrollStrip = false) {
 
   $("stormHourTag").textContent = isNow ? `Ahora (${r.hour})` : `${r.hour} ART`;
   const badge = $("riskBadge");
-  badge.className = `risk-headline risk-${r.nivel_riesgo_tormenta}`;
-  badge.textContent = `Riesgo ${r.nivel_riesgo_tormenta} de tormenta`;
   const mlPct = r.prob_tormenta_3h_pct;
+  const effectiveLevel =
+    r.nivel_riesgo_tormenta === "alto" || (Number.isFinite(mlPct) && mlPct >= 45)
+      ? "alto"
+      : r.nivel_riesgo_tormenta === "moderado" || (Number.isFinite(mlPct) && mlPct >= 20)
+        ? "moderado"
+        : "bajo";
+  badge.className = `risk-headline risk-${effectiveLevel}`;
+  badge.textContent =
+    effectiveLevel === "alto"
+      ? "Alerta: posible tormenta fuerte"
+      : effectiveLevel === "moderado"
+        ? "Atención: tiempo inestable"
+        : "Todo tranquilo por ahora";
+
   if (Number.isFinite(mlPct)) {
     $("mlProbBox").hidden = false;
     $("mlProbValue").textContent = `${n(mlPct)} %`;
     const bar = $("mlProbBar");
     bar.style.width = `${Math.max(2, Math.min(100, mlPct))}%`;
-    bar.className = `ml-prob-bar ${mlPct >= 35 ? "ml-alto" : mlPct >= 15 ? "ml-moderado" : "ml-bajo"}`;
+    bar.className = `ml-prob-bar ${mlPct >= 40 ? "ml-alto" : mlPct >= 20 ? "ml-moderado" : "ml-bajo"}`;
+    $("mlProbPlain").textContent =
+      mlPct >= 40
+        ? "Roca detecta probabilidad elevada de tormenta en las próximas 3 horas. Conviene resguardarse y mirar el mapa."
+        : mlPct >= 20
+          ? "Roca marca señales moderadas: no es seguro que llueva, pero conviene seguir la evolución."
+          : "Roca estima probabilidad baja de tormenta en las próximas 3 horas.";
   } else {
     $("mlProbBox").hidden = true;
   }
@@ -476,6 +505,178 @@ function updateFreshness(captureDate) {
   }
 }
 
+function parseGeoRssPolygon(polyStr) {
+  if (!polyStr) return [];
+  const nums = String(polyStr).trim().split(/\s+/).map(Number).filter(Number.isFinite);
+  if (nums.length < 6 || nums.length % 2 !== 0) return [];
+  const pts = [];
+  for (let i = 0; i < nums.length; i += 2) pts.push([nums[i], nums[i + 1]]);
+  return pts;
+}
+
+function pointInPolygon(lat, lon, pts) {
+  if (!pts.length) return false;
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [yi, xi] = pts[i];
+    const [yj, xj] = pts[j];
+    const intersect = (yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function isAcpActive(acp) {
+  const dt = parseUtc(acp.emitido_utc);
+  return Boolean(dt && Date.now() - dt.getTime() <= 3 * 3600 * 1000);
+}
+
+function renderMapAndZones(smn) {
+  const acpAll = smn?.acp_recent || smn?.acp_villa_mercedes || [];
+  const showRecent = $("showRecentAcpToggle")?.checked;
+  const activeAcps = acpAll.filter(isAcpActive);
+  const displayedAcps = showRecent ? acpAll : activeAcps;
+  const obs = smn?.latest_observation;
+
+  // Evaluar cada zona local (Centro, La Ribera, Villa Reynolds) contra los polígonos mostrados
+  const zoneStatus = LOCAL_ZONES.map((z) => {
+    const hits = displayedAcps.filter((a) => pointInPolygon(z.lat, z.lon, parseGeoRssPolygon(a.poligono_georss)));
+    const activeHits = hits.filter(isAcpActive);
+    return { ...z, hits, activeHits };
+  });
+
+  $("zoneChips").replaceChildren(
+    ...zoneStatus.map((z) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const cls = z.activeHits.length ? "zone-alto" : z.hits.length ? "zone-moderado" : "zone-bajo";
+      btn.className = `zone-chip ${cls}`;
+      const statusTxt = z.activeHits.length
+        ? `Aviso SMN N° ${z.activeHits[0].aviso_numero} vigente`
+        : z.hits.length
+          ? `Alcanzada por ACP N° ${z.hits[0].aviso_numero} (reciente)`
+          : "Sin aviso SMN activo";
+      btn.innerHTML = `
+        <span class="zc-head"><i class="dot ${
+          z.activeHits.length ? "dot-alto" : z.hits.length ? "dot-moderado" : "dot-bajo"
+        }"></i><strong>${z.short}</strong></span>
+        <span class="zc-status">${statusTxt}</span>
+      `;
+      btn.addEventListener("click", () => {
+        if (stormMap && zoneMarkers[z.id]) {
+          stormMap.flyTo([z.lat, z.lon], 13, { duration: 0.6 });
+          zoneMarkers[z.id].openPopup();
+        }
+      });
+      return btn;
+    })
+  );
+
+  $("mapFootnote").textContent = activeAcps.length
+    ? `Hay ${activeAcps.length} aviso(s) oficial(es) SMN vigente(s). Los polígonos rojos marcan el epicentro oficial de tormenta/granizo.`
+    : showRecent && displayedAcps.length
+      ? `Mostrando ${displayedAcps.length} aviso(s) SMN registrados recientemente en naranja punteado (como referencia histórica de trayectoria). No hay avisos vigentes en este momento.`
+      : "No hay avisos oficiales a corto plazo (ACP) vigentes en este momento sobre Villa Mercedes. Activá la casilla superior para ver el polígono del último aviso registrado (ej. tormenta del 12/12).";
+
+  if (typeof window.L === "undefined") return;
+  if (!stormMap) {
+    stormMap = L.map("stormMap", { scrollWheelZoom: false }).setView([-33.698, -65.425], 12);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap · Datos SMN &amp; Roca",
+      maxZoom: 17,
+    }).addTo(stormMap);
+    mapLayerGroup = L.layerGroup().addTo(stormMap);
+  }
+  mapLayerGroup.clearLayers();
+  zoneMarkers = {};
+
+  // Polígonos GeoRSS reales del SMN
+  displayedAcps.forEach((a) => {
+    const pts = parseGeoRssPolygon(a.poligono_georss);
+    if (!pts.length) return;
+    const active = isAcpActive(a);
+    const poly = L.polygon(pts, {
+      color: active ? "#dc2626" : "#d97706",
+      fillColor: active ? "#ef4444" : "#f59e0b",
+      fillOpacity: active ? 0.24 : 0.14,
+      weight: active ? 2.5 : 1.8,
+      dashArray: active ? null : "6 6",
+    }).addTo(mapLayerGroup);
+    const dt = parseUtc(a.emitido_utc);
+    poly.bindPopup(
+      `<strong>ACP SMN N° ${a.aviso_numero}</strong> (${active ? "Vigente" : "Referencia reciente"})<br>` +
+        `${dt ? stampFmt.format(dt) + " ART" : a.emitido_local}<br>` +
+        `${a.fenomeno || a.titulo}<br>` +
+        `<small>${a.zonas_afectadas_texto || ""}</small>`
+    );
+  });
+
+  // Marcadores de Centro, La Ribera y Villa Reynolds
+  zoneStatus.forEach((z) => {
+    const color = z.activeHits.length ? "#dc2626" : z.hits.length ? "#d97706" : "#2563eb";
+    const marker = L.circleMarker([z.lat, z.lon], {
+      radius: 9,
+      color: "#ffffff",
+      weight: 2.5,
+      fillColor: color,
+      fillOpacity: 0.95,
+    }).addTo(mapLayerGroup);
+    let extra = z.desc;
+    if (z.id === "reynolds" && obs) {
+      extra += `<br><b>Medido SMN:</b> ${n(obs.temperatura_c)} °C · ${obs.tiempo_presente} · Viento ${obs.viento_direccion_texto || ""} ${nInt(obs.viento_kmh)} km/h`;
+    }
+    marker.bindPopup(`<strong>${z.name}</strong><br>${extra}`);
+    marker.bindTooltip(z.short, { direction: "top", offset: [0, -8] });
+    zoneMarkers[z.id] = marker;
+  });
+}
+
+function renderEvaluation(evalRows) {
+  const card = $("evalCard");
+  if (!evalRows || !evalRows.length) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  const briers = evalRows.map((r) => r.brier_hora_ml).filter(Number.isFinite);
+  const avgBrier = briers.length ? briers.reduce((a, b) => a + b, 0) / briers.length : null;
+  $("evalSummaryBadge").textContent = `${evalRows.length} h evaluadas${
+    Number.isFinite(avgBrier) ? ` · Brier vivo: ${avgBrier.toFixed(4)}` : ""
+  }`;
+  $("evalRows").replaceChildren(
+    ...evalRows.map((r) => {
+      const tr = document.createElement("tr");
+      const h = String(r.hora_valida_local || "").replace("T", " ").slice(0, 16);
+      [
+        h,
+        `${n(r.temperatura_c)} vs ${n(r.obs_temperatura_c)} °C (${signed(r.error_temp_c)})`,
+        Number.isFinite(r.prob_tormenta_3h_pct) ? `${n(r.prob_tormenta_3h_pct)} %` : "—",
+        r.obs_tiempo_presente || "—",
+        r.tuvo_acp_villa_mercedes ? "Sí" : "No",
+        Number.isFinite(r.brier_hora_ml) ? r.brier_hora_ml.toFixed(4) : "—",
+      ].forEach((val) => {
+        const td = document.createElement("td");
+        td.textContent = val;
+        tr.append(td);
+      });
+      return tr;
+    })
+  );
+}
+
+function applyViewMode(mode) {
+  viewMode = mode === "tecnico" ? "tecnico" : "vecino";
+  localStorage.setItem("clima_vm_mode", viewMode);
+  const isTech = viewMode === "tecnico";
+  $("modeVecinoBtn").setAttribute("aria-pressed", String(!isTech));
+  $("modeTecnicoBtn").setAttribute("aria-pressed", String(isTech));
+  $("technicalSection").hidden = !isTech;
+  $("techTeaser").hidden = isTech;
+  if (isTech && dayRows.length) {
+    requestAnimationFrame(() => drawDetailChart($("detailChart"), CHART_META[kind]));
+  }
+}
+
 function renderSmn(smn) {
   const card = $("smnCard");
   const banner = $("acpBanner");
@@ -545,20 +746,25 @@ async function loadGold(refresh = false) {
     $("day").value = initial;
 
     const src = data.source;
+    lastPayload = data;
     const captureDate = parseUtc(src.latest_capture_utc);
     const loadedDate = parseUtc(src.loaded_at_utc);
     updateFreshness(captureDate);
     renderSmn(data.smn);
+    renderMapAndZones(data.smn);
+    renderEvaluation(data.evaluation);
 
     $("originMeta").textContent = `Databricks · ${src.table} (${src.row_count} filas)${
-      src.ml_model ? ` · ML ${src.ml_model}` : ""
+      src.ml_model ? ` · Modelo Roca (${src.ml_model})` : ""
     } + SMN Silver vía ${src.warehouse_name}. Última captura Open-Meteo: ${
       captureDate ? stampFmt.format(captureDate) + " ART" : "—"
     }.`;
     $("refreshMeta").textContent = `Leído desde Gold: ${loadedDate ? stampFmt.format(loadedDate) + " ART" : "—"}`;
 
     $("content").hidden = false;
+    applyViewMode(viewMode);
     renderDay();
+    if (stormMap) setTimeout(() => stormMap.invalidateSize(), 150);
   } catch (err) {
     $("status").hidden = false;
     $("status").textContent = `No se pudo leer Databricks Gold: ${err.message}`;
@@ -570,6 +776,15 @@ async function loadGold(refresh = false) {
 function bindEvents() {
   $("day").addEventListener("change", renderDay);
   $("refreshBtn").addEventListener("click", () => loadGold(true));
+  $("modeVecinoBtn").addEventListener("click", () => applyViewMode("vecino"));
+  $("modeTecnicoBtn").addEventListener("click", () => applyViewMode("tecnico"));
+  $("openTechBtn").addEventListener("click", () => {
+    applyViewMode("tecnico");
+    $("technicalSection").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  $("showRecentAcpToggle").addEventListener("change", () => {
+    if (lastPayload) renderMapAndZones(lastPayload.smn);
+  });
 
   document.querySelectorAll("[data-kind]").forEach((btn) => {
     btn.addEventListener("click", () => {

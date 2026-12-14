@@ -19,6 +19,7 @@ WEB = ROOT / "web"
 GOLD_TABLE = "clima_vm.gold.pronostico_vigente_horario"
 SMN_OBS_TABLE = "clima_vm.silver.smn_observaciones"
 SMN_ACP_TABLE = "clima_vm.silver.smn_acp"
+GOLD_EVAL_TABLE = "clima_vm.gold.evaluacion_tormentas_vivo"
 
 GOLD_QUERY = f"""
 SELECT
@@ -82,12 +83,32 @@ SELECT
     menciona_granizo,
     menciona_rafagas,
     zonas_afectadas_texto,
+    poligono_georss,
     incluye_villa_mercedes_poligono,
-    menciona_gral_pedernera
+    incluye_villa_reynolds_poligono,
+    menciona_gral_pedernera,
+    afecta_villa_mercedes
 FROM {SMN_ACP_TABLE}
 WHERE afecta_villa_mercedes = TRUE
+   OR emitido_utc >= CURRENT_TIMESTAMP() - INTERVAL 4 HOURS
 ORDER BY emitido_utc DESC
-LIMIT 3
+LIMIT 10
+""".strip()
+
+GOLD_EVAL_QUERY = f"""
+SELECT
+    CAST(hora_valida_local AS STRING) AS hora_valida_local,
+    temperatura_c,
+    obs_temperatura_c,
+    error_temp_c,
+    prob_tormenta_3h_pct,
+    obs_tiempo_presente,
+    tuvo_acp_villa_mercedes,
+    y_real_tormenta_o_acp,
+    brier_hora_ml
+FROM {GOLD_EVAL_TABLE}
+ORDER BY hora_valida_local DESC
+LIMIT 12
 """.strip()
 
 FLOAT_COLS = {
@@ -106,8 +127,11 @@ FLOAT_COLS = {
     "prob_tormenta_3h_pct",
     "visibilidad_km",
     "presion_hpa",
+    "obs_temperatura_c",
+    "error_temp_c",
+    "brier_hora_ml",
 }
-INT_COLS = {"codigo_tiempo_wmo"}
+INT_COLS = {"codigo_tiempo_wmo", "y_real_tormenta_o_acp"}
 BOOL_COLS = {
     "indica_tormenta",
     "indica_lluvia",
@@ -116,7 +140,10 @@ BOOL_COLS = {
     "menciona_granizo",
     "menciona_rafagas",
     "incluye_villa_mercedes_poligono",
+    "incluye_villa_reynolds_poligono",
     "menciona_gral_pedernera",
+    "afecta_villa_mercedes",
+    "tuvo_acp_villa_mercedes",
 }
 
 
@@ -212,6 +239,10 @@ class GoldDataSource:
             acp_rows = self._run_query(SMN_ACP_QUERY)
         except Exception:
             acp_rows = []
+        try:
+            eval_rows = self._run_query(GOLD_EVAL_QUERY)
+        except Exception:
+            eval_rows = []
 
         fetched_values = sorted({r["fetched_at_utc"] for r in rows if r.get("fetched_at_utc")})
         model_versions = sorted({r["modelo_tormenta_version"] for r in rows if r.get("modelo_tormenta_version")})
@@ -228,14 +259,20 @@ class GoldDataSource:
             },
             "smn": {
                 "latest_observation": latest_obs,
-                "acp_villa_mercedes": acp_rows,
+                "acp_villa_mercedes": [r for r in acp_rows if r.get("afecta_villa_mercedes")],
+                "acp_recent": acp_rows,
             },
+            "evaluation": eval_rows,
             "rows": rows,
         }
 
 
 class Handler(SimpleHTTPRequestHandler):
     datasource: GoldDataSource
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
 
     def do_GET(self):
         parsed = urlsplit(self.path)

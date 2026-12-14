@@ -1,0 +1,347 @@
+{
+  "datasets": [
+    {
+      "name": "ds_pronostico",
+      "displayName": "Pronóstico vigente + ML (Villa Mercedes)",
+      "queryLines": [
+        "SELECT hora_valida_local, temperatura_c, precipitacion_mm, cape_j_kg,\n",
+        "       rafaga_kmh, prob_tormenta_3h_ml, prob_tormenta_3h_pct,\n",
+        "       nivel_riesgo_tormenta, codigo_tiempo_wmo\n",
+        "FROM pronostico_vigente_horario\n",
+        "ORDER BY hora_valida_local"
+      ]
+    },
+    {
+      "name": "ds_evaluacion_vivo",
+      "displayName": "Evaluación en vivo (Gold ML vs SMN)",
+      "queryLines": [
+        "SELECT hora_valida_local, temperatura_c, obs_temperatura_c, error_temp_c,\n",
+        "       prob_tormenta_3h_pct, obs_tiempo_presente, tuvo_acp_villa_mercedes,\n",
+        "       y_real_tormenta_o_acp, brier_hora_ml\n",
+        "FROM evaluacion_tormentas_vivo\n",
+        "ORDER BY hora_valida_local DESC"
+      ]
+    },
+    {
+      "name": "ds_historico_mensual",
+      "displayName": "Climatología mensual de tormentas (SAOR)",
+      "queryLines": [
+        "SELECT DATE_TRUNC('month', hora_valida_local) AS mes,\n",
+        "       COUNT(*) AS horas_observadas,\n",
+        "       SUM(y_tormenta_hora) AS horas_tormenta,\n",
+        "       ROUND(100.0 * AVG(y_tormenta_hora), 2) AS tasa_tormenta_pct\n",
+        "FROM dataset_tormentas_horario\n",
+        "GROUP BY DATE_TRUNC('month', hora_valida_local)\n",
+        "ORDER BY mes"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "monitoreo",
+      "displayName": "Monitoreo y Predicción",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "header",
+            "multilineTextboxSpec": {
+              "lines": [
+                "# Clima VM — Monitoreo y Predicción Probabilística de Tormentas\n",
+                "\n",
+                "Tablero operativo sobre `clima_vm.gold` para **Villa Mercedes (San Luis)**. Combina pronóstico horario de Open-Meteo, probabilidad calibrada de tormenta a 3 horas (`tormenta_prob_3h@prod`), evaluación en vivo frente a la estación oficial **SMN Villa Reynolds (OMM 87448)** y climatología histórica `SAOR`."
+              ]
+            }
+          },
+          "position": { "x": 0, "y": 0, "width": 12, "height": 2 }
+        },
+        {
+          "widget": {
+            "name": "kpi-max-prob-ml",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_pronostico",
+                  "fields": [
+                    { "name": "max(prob_tormenta_3h_ml)", "expression": "MAX(`prob_tormenta_3h_ml`)" }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "max(prob_tormenta_3h_ml)",
+                  "displayName": "Pico Prob. ML (3h)",
+                  "format": { "type": "number-percent", "decimalPlaces": { "type": "max", "places": 1 } }
+                }
+              },
+              "frame": { "showTitle": true, "title": "Pico Probabilidad ML (próx. 3h)" }
+            }
+          },
+          "position": { "x": 0, "y": 2, "width": 3, "height": 3 }
+        },
+        {
+          "widget": {
+            "name": "kpi-max-cape",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_pronostico",
+                  "fields": [
+                    { "name": "max(cape_j_kg)", "expression": "MAX(`cape_j_kg`)" }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "max(cape_j_kg)",
+                  "displayName": "CAPE Máximo",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": { "type": "max", "places": 0 },
+                    "formatTemplate": "{{ @formatted }} J/kg"
+                  }
+                }
+              },
+              "frame": { "showTitle": true, "title": "CAPE máximo en ventana" }
+            }
+          },
+          "position": { "x": 3, "y": 2, "width": 3, "height": 3 }
+        },
+        {
+          "widget": {
+            "name": "kpi-lluvia-total",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_pronostico",
+                  "fields": [
+                    { "name": "sum(precipitacion_mm)", "expression": "SUM(`precipitacion_mm`)" }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(precipitacion_mm)",
+                  "displayName": "Lluvia acumulada",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": { "type": "max", "places": 1 },
+                    "formatTemplate": "{{ @formatted }} mm"
+                  }
+                }
+              },
+              "frame": { "showTitle": true, "title": "Lluvia acumulada (ventana)" }
+            }
+          },
+          "position": { "x": 6, "y": 2, "width": 3, "height": 3 }
+        },
+        {
+          "widget": {
+            "name": "kpi-brier-vivo",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_evaluacion_vivo",
+                  "fields": [
+                    { "name": "avg(brier_hora_ml)", "expression": "AVG(`brier_hora_ml`)" }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(brier_hora_ml)",
+                  "displayName": "Brier Score en vivo",
+                  "format": { "type": "number-plain", "decimalPlaces": { "type": "max", "places": 4 } }
+                }
+              },
+              "frame": { "showTitle": true, "title": "Brier Score ML en vivo (↓ mejor)" }
+            }
+          },
+          "position": { "x": 9, "y": 2, "width": 3, "height": 3 }
+        },
+        {
+          "widget": {
+            "name": "chart-prob-ml",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_pronostico",
+                  "fields": [
+                    { "name": "hora_valida_local", "expression": "`hora_valida_local`" },
+                    { "name": "prob_tormenta_3h_pct", "expression": "`prob_tormenta_3h_pct`" },
+                    { "name": "nivel_riesgo_tormenta", "expression": "`nivel_riesgo_tormenta`" }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": { "fieldName": "hora_valida_local", "scale": { "type": "temporal" }, "displayName": "Hora local (ART)" },
+                "y": { "fieldName": "prob_tormenta_3h_pct", "scale": { "type": "quantitative" }, "displayName": "Prob. ML (%)" },
+                "color": {
+                  "fieldName": "nivel_riesgo_tormenta",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      { "value": "alto", "color": "#DC2626" },
+                      { "value": "moderado", "color": "#F59E0B" },
+                      { "value": "bajo", "color": "#22C55E" }
+                    ]
+                  },
+                  "displayName": "Riesgo"
+                }
+              },
+              "frame": { "showTitle": true, "title": "Probabilidad ML de tormenta (próx. 3h) por hora" }
+            }
+          },
+          "position": { "x": 0, "y": 5, "width": 7, "height": 6 }
+        },
+        {
+          "widget": {
+            "name": "chart-temp-cape",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_pronostico",
+                  "fields": [
+                    { "name": "hora_valida_local", "expression": "`hora_valida_local`" },
+                    { "name": "temperatura_c", "expression": "`temperatura_c`" },
+                    { "name": "rafaga_kmh", "expression": "`rafaga_kmh`" }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": { "fieldName": "hora_valida_local", "scale": { "type": "temporal" }, "displayName": "Hora local (ART)" },
+                "y": {
+                  "scale": { "type": "quantitative" },
+                  "fields": [
+                    { "fieldName": "temperatura_c", "displayName": "Temperatura (°C)" },
+                    { "fieldName": "rafaga_kmh", "displayName": "Ráfagas (km/h)" }
+                  ]
+                }
+              },
+              "frame": { "showTitle": true, "title": "Temperatura (°C) y Ráfagas (km/h)" }
+            }
+          },
+          "position": { "x": 7, "y": 5, "width": 5, "height": 6 }
+        },
+        {
+          "widget": {
+            "name": "table-eval-vivo",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_evaluacion_vivo",
+                  "fields": [
+                    { "name": "hora_valida_local", "expression": "`hora_valida_local`" },
+                    { "name": "temperatura_c", "expression": "`temperatura_c`" },
+                    { "name": "obs_temperatura_c", "expression": "`obs_temperatura_c`" },
+                    { "name": "error_temp_c", "expression": "`error_temp_c`" },
+                    { "name": "prob_tormenta_3h_pct", "expression": "`prob_tormenta_3h_pct`" },
+                    { "name": "obs_tiempo_presente", "expression": "`obs_tiempo_presente`" },
+                    { "name": "tuvo_acp_villa_mercedes", "expression": "`tuvo_acp_villa_mercedes`" },
+                    { "name": "brier_hora_ml", "expression": "`brier_hora_ml`" }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  { "fieldName": "hora_valida_local", "displayName": "Hora local" },
+                  { "fieldName": "temperatura_c", "displayName": "Temp. pron. (°C)" },
+                  { "fieldName": "obs_temperatura_c", "displayName": "Temp. SMN (°C)" },
+                  { "fieldName": "error_temp_c", "displayName": "Error (°C)" },
+                  { "fieldName": "prob_tormenta_3h_pct", "displayName": "Prob. ML (%)" },
+                  { "fieldName": "obs_tiempo_presente", "displayName": "Tiempo SMN" },
+                  { "fieldName": "tuvo_acp_villa_mercedes", "displayName": "ACP VM" },
+                  { "fieldName": "brier_hora_ml", "displayName": "Brier hora" }
+                ]
+              },
+              "frame": { "showTitle": true, "title": "Evaluación en vivo · Pronóstico Gold + ML vs SMN Villa Reynolds" }
+            }
+          },
+          "position": { "x": 0, "y": 11, "width": 7, "height": 5 }
+        },
+        {
+          "widget": {
+            "name": "chart-climatologia",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_historico_mensual",
+                  "fields": [
+                    { "name": "mes", "expression": "`mes`" },
+                    { "name": "horas_tormenta", "expression": "`horas_tormenta`" }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": { "fieldName": "mes", "scale": { "type": "temporal" }, "displayName": "Mes" },
+                "y": { "fieldName": "horas_tormenta", "scale": { "type": "quantitative" }, "displayName": "Horas con tormenta (SAOR)" }
+              },
+              "frame": { "showTitle": true, "title": "Climatología real de tormentas · SAOR (2025–2026)" }
+            }
+          },
+          "position": { "x": 7, "y": 11, "width": 5, "height": 5 }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": { "light": "#F3F7FC", "dark": "#111827" },
+      "widgetBackgroundColor": { "light": "#FFFFFF", "dark": "#1F2937" },
+      "widgetBorderColor": { "light": "#E4ECF5", "dark": "#374151" },
+      "fontColor": { "light": "#102136", "dark": "#F3F4F6" },
+      "selectionColor": { "light": "#2563EB", "dark": "#60A5FA" },
+      "visualizationColors": ["#2563EB", "#DC2626", "#F59E0B", "#0D9488", "#7C3AED", "#22C55E"],
+      "widgetHeaderAlignment": "LEFT"
+    }
+  }
+}

@@ -20,8 +20,17 @@ OM_FIELDS = (
     ("dew_point_2m", "punto_rocio_c", "°C", "DOUBLE"),
     ("pressure_msl", "presion_nivel_mar_hpa", "hPa", "DOUBLE"),
     ("precipitation", "precipitacion_mm", "mm", "DOUBLE"),
+    ("rain", "lluvia_estratiforme_mm", "mm", "DOUBLE"),
+    ("showers", "chaparrones_convectivos_mm", "mm", "DOUBLE"),
     ("weather_code", "codigo_tiempo_wmo", "wmo code", "INT"),
     ("cape", "cape_j_kg", "J/kg", "DOUBLE"),
+    ("convective_inhibition", "cin_j_kg", "J/kg", "DOUBLE"),
+    ("lifted_index", "lifted_index_c", "°C", "DOUBLE"),
+    ("vapour_pressure_deficit", "vpd_kpa", "kPa", "DOUBLE"),
+    ("cloud_cover", "nubosidad_total_pct", "%", "DOUBLE"),
+    ("cloud_cover_low", "nubosidad_baja_pct", "%", "DOUBLE"),
+    ("cloud_cover_mid", "nubosidad_media_pct", "%", "DOUBLE"),
+    ("cloud_cover_high", "nubosidad_alta_pct", "%", "DOUBLE"),
     ("wind_speed_10m", "viento_kmh", "km/h", "DOUBLE"),
     ("wind_direction_10m", "direccion_viento_grados", "°", "DOUBLE"),
     ("wind_gusts_10m", "rafaga_kmh", "km/h", "DOUBLE"),
@@ -55,6 +64,10 @@ def build_silver_open_meteo(spark):
     )
     df.createOrReplaceTempView("vm_hist_om_source")
     spark.sql(f"CREATE TABLE IF NOT EXISTS {SILVER_OM} USING DELTA AS SELECT * FROM vm_hist_om_source WHERE FALSE")
+    existing_cols = {c.name for c in spark.table(SILVER_OM).schema.fields}
+    for _, dst, _, dtype in OM_FIELDS:
+        if dst not in existing_cols:
+            spark.sql(f"ALTER TABLE {SILVER_OM} ADD COLUMNS ({dst} {dtype})").collect()
     metrics = spark.sql(f"""
         MERGE INTO {SILVER_OM} AS t
         USING vm_hist_om_source AS s

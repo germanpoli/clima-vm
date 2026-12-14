@@ -6,7 +6,9 @@
   <meta name="theme-color" content="#f3f7fc">
   <title>Clima VM · Villa Mercedes</title>
   <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
   <link rel="stylesheet" href="/style.css">
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -23,6 +25,10 @@
         <span id="freshnessPill" class="freshness-pill">Conectando…</span>
       </div>
       <div class="controls">
+        <div class="mode-switch" role="group" aria-label="Nivel de detalle">
+          <button id="modeVecinoBtn" type="button" aria-pressed="true">Simple</button>
+          <button id="modeTecnicoBtn" type="button" aria-pressed="false">Técnico</button>
+        </div>
         <label class="day-control">
           <span class="sr-only">Elegir día</span>
           <select id="day" aria-label="Día de consulta"></select>
@@ -43,7 +49,7 @@
     <div id="acpBanner" class="acp-banner" role="alert" hidden></div>
 
     <div id="content" hidden>
-      <!-- Hero atmosférico -->
+      <!-- NIVEL 1: VISTA CLARA PARA CUALQUIER VECINO -->
       <section class="hero card">
         <div class="hero-left">
           <div class="hero-location">
@@ -64,29 +70,32 @@
           <div class="hero-stats" id="heroStats"></div>
         </div>
 
-        <aside class="storm-panel" aria-label="Riesgo de tormenta">
+        <aside class="storm-panel" aria-label="Pronóstico de tormentas Roca">
           <div class="storm-panel-head">
-            <span class="eyebrow" style="margin:0">Riesgo de tormenta</span>
+            <span class="eyebrow" style="margin:0">Modelo Roca · Tormentas</span>
             <span id="stormHourTag" class="storm-hour-tag">—</span>
           </div>
 
-          <div id="riskBadge" class="risk-headline risk-bajo">Riesgo bajo de tormenta</div>
+          <div id="riskBadge" class="risk-headline risk-bajo">Todo tranquilo por ahora</div>
+
           <div class="ml-prob-box" id="mlProbBox">
             <div class="ml-prob-head">
-              <span class="ml-prob-label">Probabilidad ML de tormenta (próx. 3h)</span>
+              <span class="ml-prob-label">Probabilidad de tormenta (próx. 3h)</span>
               <strong id="mlProbValue" class="ml-prob-value">—</strong>
             </div>
             <div class="ml-prob-track" aria-hidden="true">
               <div id="mlProbBar" class="ml-prob-bar" style="width:0%"></div>
             </div>
+            <p id="mlProbPlain" class="ml-prob-plain"></p>
           </div>
+
           <p id="riskReason" class="risk-reason"></p>
 
           <div class="storm-divider"></div>
 
           <div class="storm-peak-row">
             <div>
-              <span class="storm-peak-label">Pico del día</span>
+              <span class="storm-peak-label">Mayor riesgo del día</span>
               <strong id="dayPeakText">—</strong>
             </div>
             <button id="jumpPeakBtn" class="btn-link" type="button" hidden>Ver hora pico →</button>
@@ -94,17 +103,24 @@
         </aside>
       </section>
 
-      <!-- Observación real SMN (Villa Reynolds) y estado ACP -->
-      <section id="smnCard" class="card smn-card" aria-label="Observación real del SMN" hidden>
-        <div class="smn-head">
+      <!-- Mapa interactivo de zonas (Centro · La Ribera · Villa Reynolds + Polígonos SMN) -->
+      <section class="card map-section" aria-label="Mapa de zonas afectadas en Villa Mercedes">
+        <div class="section-head">
           <div>
-            <p class="eyebrow">Estación oficial · SMN Villa Reynolds (OMM 87448)</p>
-            <h2 id="smnWeatherTitle">Observación real</h2>
+            <p class="eyebrow">Mapa en vivo · Epicentro y zonas</p>
+            <h2>¿Mi zona está bajo aviso de tormenta?</h2>
           </div>
-          <span id="smnTimeBadge" class="freshness-pill">—</span>
+          <label class="map-toggle">
+            <input id="showRecentAcpToggle" type="checkbox">
+            <span>Mostrar últimos avisos SMN registrados</span>
+          </label>
         </div>
-        <div id="smnStats" class="smn-stats"></div>
-        <p id="smnAcpNote" class="smn-acp-note"></p>
+
+        <div id="zoneChips" class="zone-chips" aria-label="Estado por barrio y localidad"></div>
+
+        <div id="stormMap" class="storm-map" aria-label="Mapa interactivo de Villa Mercedes, La Ribera y Villa Reynolds"></div>
+
+        <p id="mapFootnote" class="map-footnote"></p>
       </section>
 
       <!-- Tira horizontal de horas -->
@@ -123,80 +139,135 @@
         <div id="hourlyStrip" class="hourly-strip" role="listbox" aria-label="Horas del día"></div>
       </section>
 
-      <!-- KPIs del día -->
-      <section class="kpis" aria-label="Resumen del día">
-        <article class="card kpi">
-          <span class="kpi-label">Lluvia acumulada</span>
-          <strong class="kpi-value" id="kpiRain">—</strong>
-          <small class="kpi-note" id="kpiRainNote"></small>
-        </article>
-        <article class="card kpi">
-          <span class="kpi-label">Ráfaga máxima</span>
-          <strong class="kpi-value" id="kpiGust">—</strong>
-          <small class="kpi-note" id="kpiGustNote"></small>
-        </article>
-        <article class="card kpi">
-          <span class="kpi-label">Energía convectiva (CAPE)</span>
-          <strong class="kpi-value" id="kpiCape">—</strong>
-          <small class="kpi-note" id="kpiCapeNote"></small>
-        </article>
-        <article class="card kpi">
-          <span class="kpi-label">Caída máx. de presión</span>
-          <strong class="kpi-value" id="kpiPres">—</strong>
-          <small class="kpi-note" id="kpiPresNote"></small>
-        </article>
-      </section>
+      <!-- Invitación suave a abrir el Modo Técnico desde la vista simple -->
+      <div id="techTeaser" class="tech-teaser">
+        <div>
+          <strong>¿Te interesa el detalle meteorológico y técnico?</strong>
+          <span>Activá el Modo Técnico para ver CAPE, caída de presión, estación SMN Villa Reynolds, gráficos avanzados y la evaluación en vivo de Roca.</span>
+        </div>
+        <button id="openTechBtn" class="btn-refresh" type="button">Abrir Modo Técnico</button>
+      </div>
 
-      <!-- Gráfico interactivo unificado -->
-      <section class="card chart-section">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Evolución del día</p>
-            <h2 id="chartTitle">Temperatura horaria · °C</h2>
-          </div>
-          <div class="segmented" role="group" aria-label="Variable a graficar">
-            <button type="button" data-kind="probml" aria-pressed="false">Prob. ML</button>
-            <button type="button" data-kind="temp" aria-pressed="true">Temp</button>
-            <button type="button" data-kind="rain" aria-pressed="false">Lluvia</button>
-            <button type="button" data-kind="gust" aria-pressed="false">Ráfagas</button>
-            <button type="button" data-kind="cape" aria-pressed="false">CAPE</button>
-            <button type="button" data-kind="dpres" aria-pressed="false">Δ Presión</button>
-          </div>
+      <!-- NIVEL 2: MODO TÉCNICO (METEOROLOGÍA AVANZADA + MLOPS ROCA) -->
+      <div id="technicalSection" hidden>
+        <div class="tech-divider">
+          <span>Panel Técnico · Meteorología &amp; Evaluación de Roca</span>
         </div>
 
-        <div class="canvas-frame">
-          <canvas id="detailChart" tabindex="0" aria-label="Gráfico horario interactivo"></canvas>
-        </div>
+        <!-- Observación real SMN (Villa Reynolds) -->
+        <section id="smnCard" class="card smn-card" aria-label="Observación real del SMN" hidden>
+          <div class="smn-head">
+            <div>
+              <p class="eyebrow">Estación oficial · SMN Villa Reynolds (OMM 87448)</p>
+              <h2 id="smnWeatherTitle">Observación real</h2>
+            </div>
+            <span id="smnTimeBadge" class="freshness-pill">—</span>
+          </div>
+          <div id="smnStats" class="smn-stats"></div>
+          <p id="smnAcpNote" class="smn-acp-note"></p>
+        </section>
 
-        <div id="hourDetail" class="readings" aria-live="polite"></div>
-      </section>
+        <!-- KPIs técnicos del día -->
+        <section class="kpis" aria-label="Resumen técnico del día">
+          <article class="card kpi">
+            <span class="kpi-label">Lluvia acumulada</span>
+            <strong class="kpi-value" id="kpiRain">—</strong>
+            <small class="kpi-note" id="kpiRainNote"></small>
+          </article>
+          <article class="card kpi">
+            <span class="kpi-label">Ráfaga máxima</span>
+            <strong class="kpi-value" id="kpiGust">—</strong>
+            <small class="kpi-note" id="kpiGustNote"></small>
+          </article>
+          <article class="card kpi">
+            <span class="kpi-label">Energía convectiva (CAPE)</span>
+            <strong class="kpi-value" id="kpiCape">—</strong>
+            <small class="kpi-note" id="kpiCapeNote"></small>
+          </article>
+          <article class="card kpi">
+            <span class="kpi-label">Caída máx. de presión</span>
+            <strong class="kpi-value" id="kpiPres">—</strong>
+            <small class="kpi-note" id="kpiPresNote"></small>
+          </article>
+        </section>
 
-      <!-- Tabla completa de Gold -->
-      <section class="card table-section">
-        <details>
-          <summary>Ver tabla completa desde Databricks Gold</summary>
+        <!-- Gráfico interactivo unificado -->
+        <section class="card chart-section">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Evolución técnica del día</p>
+              <h2 id="chartTitle">Probabilidad Roca (próx. 3h) · %</h2>
+            </div>
+            <div class="segmented" role="group" aria-label="Variable a graficar">
+              <button type="button" data-kind="probml" aria-pressed="true">Prob. Roca</button>
+              <button type="button" data-kind="temp" aria-pressed="false">Temp</button>
+              <button type="button" data-kind="rain" aria-pressed="false">Lluvia</button>
+              <button type="button" data-kind="gust" aria-pressed="false">Ráfagas</button>
+              <button type="button" data-kind="cape" aria-pressed="false">CAPE</button>
+              <button type="button" data-kind="dpres" aria-pressed="false">Δ Presión</button>
+            </div>
+          </div>
+
+          <div class="canvas-frame">
+            <canvas id="detailChart" tabindex="0" aria-label="Gráfico horario interactivo"></canvas>
+          </div>
+
+          <div id="hourDetail" class="readings" aria-live="polite"></div>
+        </section>
+
+        <!-- Evaluación en vivo de Roca (MLOps) -->
+        <section id="evalCard" class="card table-section" hidden>
+          <div class="section-head" style="margin-bottom:12px">
+            <div>
+              <p class="eyebrow">MLOps en vivo · clima_vm.gold.evaluacion_tormentas_vivo</p>
+              <h2>Desempeño real de Roca vs SMN Villa Reynolds</h2>
+            </div>
+            <span id="evalSummaryBadge" class="freshness-pill fresh">—</span>
+          </div>
           <div class="table-scroll">
             <table>
               <thead>
                 <tr>
-                  <th>Hora</th>
-                  <th>Temp (Δ1h)</th>
-                  <th>Presión (Δ1h)</th>
-                  <th>Humedad</th>
-                  <th>Lluvia</th>
-                  <th>Prob.</th>
-                  <th>Ráfaga</th>
-                  <th>CAPE</th>
-                  <th>Prob. ML (3h)</th>
-                  <th>Condición</th>
-                  <th>Riesgo tormenta</th>
+                  <th>Hora local</th>
+                  <th>Temp pron. vs real</th>
+                  <th>Prob. Roca (3h)</th>
+                  <th>Observado SMN</th>
+                  <th>ACP VM</th>
+                  <th>Brier hora</th>
                 </tr>
               </thead>
-              <tbody id="rows"></tbody>
+              <tbody id="evalRows"></tbody>
             </table>
           </div>
-        </details>
-      </section>
+        </section>
+
+        <!-- Tabla completa de Gold -->
+        <section class="card table-section">
+          <details>
+            <summary>Ver tabla completa desde Databricks Gold</summary>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Hora</th>
+                    <th>Temp (Δ1h)</th>
+                    <th>Presión (Δ1h)</th>
+                    <th>Humedad</th>
+                    <th>Lluvia</th>
+                    <th>Prob. lluvia</th>
+                    <th>Ráfaga</th>
+                    <th>CAPE</th>
+                    <th>Prob. Roca (3h)</th>
+                    <th>Condición</th>
+                    <th>Riesgo</th>
+                  </tr>
+                </thead>
+                <tbody id="rows"></tbody>
+              </table>
+            </div>
+          </details>
+        </section>
+      </div>
 
       <footer class="footer">
         <div>
