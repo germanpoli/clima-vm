@@ -5,7 +5,8 @@ import json
 import os
 import shutil
 import threading
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +19,12 @@ from clima_vm.environment import Environment, add_env_argument
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
+DEFAULT_CACHE_TTL_SECONDS = 300
+RISK_POLICY = {
+    "version": "v1",
+    "ml_moderate_pct": 20.0,
+    "ml_high_pct": 40.0,
+}
 GOLD_QUERY = """
 SELECT
     location_id,
@@ -88,8 +95,11 @@ SELECT
 FROM {SMN_ACP_TABLE}
 WHERE afecta_villa_mercedes = TRUE
    OR emitido_utc >= CURRENT_TIMESTAMP() - INTERVAL 4 HOURS
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(afecta_villa_mercedes, FALSE)
+    ORDER BY emitido_utc DESC
+) <= 10
 ORDER BY emitido_utc DESC
-LIMIT 10
 """.strip()
 
 GOLD_EVAL_QUERY = """
@@ -191,28 +201,54 @@ def cast_value(col: str, raw: str | None):
 
 
 class GoldDataSource:
-    """Consulta la tabla Gold vía Databricks SQL Statement Execution API con caché en memoria."""
+    """Consulta la tabla Gold vía Databricks SQL Statement Execution API con caché en memoria con TTL."""
 
-    def __init__(self, profile: str, warehouse_id: str | None = None, *, env: Environment):
+    def __init__(
+        self,
+        profile: str,
+        warehouse_id: str | None = None,
+        *,
+        env: Environment,
+        cache_ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
+        client: WorkspaceClient | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ):
         env = Environment(env)
+        if cache_ttl_seconds < 0:
+            raise ValueError("cache_ttl_seconds debe ser >= 0")
         self.gold_table = env.table("gold", "pronostico_vigente_horario")
         self.gold_query = GOLD_QUERY.format(GOLD_TABLE=self.gold_table)
         self.obs_query = SMN_OBS_QUERY.format(SMN_OBS_TABLE=env.table("silver", "smn_observaciones"))
         self.acp_query = SMN_ACP_QUERY.format(SMN_ACP_TABLE=env.table("silver", "smn_acp"))
         self.eval_query = GOLD_EVAL_QUERY.format(GOLD_EVAL_TABLE=env.table("gold", "evaluacion_tormentas_vivo"))
-        ensure_databricks_cli_in_path()
         self.profile = profile
-        self.client = WorkspaceClient(profile=profile)
-        self.warehouse_id, self.warehouse_name = resolve_warehouse(self.client, warehouse_id)
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self._clock = clock or (lambda: datetime.now(UTC))
+        if client is None:
+            ensure_databricks_cli_in_path()
+            self.client = WorkspaceClient(profile=profile)
+            self.warehouse_id, self.warehouse_name = resolve_warehouse(self.client, warehouse_id)
+        else:
+            self.client = client
+            self.warehouse_id = warehouse_id or "test-warehouse"
+            self.warehouse_name = warehouse_id or "test-warehouse"
         self._lock = threading.Lock()
         self._cache: dict | None = None
+        self._cache_expires_at: datetime | None = None
 
     def get_payload(self, force_refresh: bool = False) -> dict:
         with self._lock:
-            if self._cache is not None and not force_refresh:
+            now = self._clock()
+            if (
+                not force_refresh
+                and self._cache is not None
+                and self._cache_expires_at is not None
+                and now < self._cache_expires_at
+            ):
                 return self._cache
-            payload = self._fetch_from_databricks()
+            payload = self._fetch_from_databricks(now)
             self._cache = payload
+            self._cache_expires_at = now + timedelta(seconds=self.cache_ttl_seconds)
             return payload
 
     def _run_query(self, sql: str) -> list[dict]:
@@ -231,21 +267,42 @@ class GoldDataSource:
         raw_rows = response.result.data_array or []
         return [{col: cast_value(col, val) for col, val in zip(columns, raw_row)} for raw_row in raw_rows]
 
-    def _fetch_from_databricks(self) -> dict:
+    def _fetch_from_databricks(self, checked_at: datetime | None = None) -> dict:
+        now = checked_at or self._clock()
+        checked_iso = now.isoformat()
+        expires_iso = (now + timedelta(seconds=self.cache_ttl_seconds)).isoformat()
         rows = self._run_query(self.gold_query)
+
+        obs_status = "ok"
+        obs_error = None
         try:
             obs_rows = self._run_query(self.obs_query)
             latest_obs = obs_rows[0] if obs_rows else None
-        except Exception:  # noqa: BLE001 - fuente complementaria opcional
+        except Exception as exc:  # noqa: BLE001 - fuente complementaria con estado explícito
             latest_obs = None
+            obs_status = "unverified"
+            obs_error = str(exc)
+
+        acp_status = "ok"
+        acp_error = None
         try:
             acp_rows = self._run_query(self.acp_query)
-        except Exception:  # noqa: BLE001 - fuente complementaria opcional
-            acp_rows = []
+            acp_vm: list[dict] | None = [r for r in acp_rows if r.get("afecta_villa_mercedes")]
+            acp_recent: list[dict] | None = acp_rows
+        except Exception as exc:  # noqa: BLE001 - nunca convertir fallo en lista vacía
+            acp_vm = None
+            acp_recent = None
+            acp_status = "unverified"
+            acp_error = str(exc)
+
+        eval_status = "ok"
+        eval_error = None
         try:
-            eval_rows = self._run_query(self.eval_query)
-        except Exception:  # noqa: BLE001 - fuente complementaria opcional
-            eval_rows = []
+            eval_rows: list[dict] | None = self._run_query(self.eval_query)
+        except Exception as exc:  # noqa: BLE001 - fuente complementaria con estado explícito
+            eval_rows = None
+            eval_status = "unverified"
+            eval_error = str(exc)
 
         fetched_values = sorted({r["fetched_at_utc"] for r in rows if r.get("fetched_at_utc")})
         model_versions = sorted({r["modelo_tormenta_version"] for r in rows if r.get("modelo_tormenta_version")})
@@ -258,14 +315,24 @@ class GoldDataSource:
                 "row_count": len(rows),
                 "latest_capture_utc": fetched_values[-1] if fetched_values else None,
                 "ml_model": model_versions[-1] if model_versions else None,
-                "loaded_at_utc": datetime.now(UTC).isoformat(),
+                "loaded_at_utc": checked_iso,
+                "cache_ttl_seconds": self.cache_ttl_seconds,
+                "expires_at_utc": expires_iso,
             },
+            "policy": dict(RISK_POLICY),
             "smn": {
+                "checked_at_utc": checked_iso,
+                "obs_status": obs_status,
+                "obs_error": obs_error,
                 "latest_observation": latest_obs,
-                "acp_villa_mercedes": [r for r in acp_rows if r.get("afecta_villa_mercedes")],
-                "acp_recent": acp_rows,
+                "acp_status": acp_status,
+                "acp_error": acp_error,
+                "acp_villa_mercedes": acp_vm,
+                "acp_recent": acp_recent,
             },
-            "evaluation": eval_rows,
+            "evaluation_status": eval_status,
+            "evaluation_error": eval_error,
+            "evaluation": eval_rows if eval_rows is not None else [],
             "rows": rows,
         }
 

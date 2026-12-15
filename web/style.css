@@ -851,6 +851,22 @@ th {
   border-color: #fde68a;
 }
 
+.zone-chip.zone-unverified {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  border-style: dashed;
+}
+
+.dot-unverified {
+  background: #94a3b8;
+}
+
+.acp-banner.acp-unverified {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
 .zc-head {
   display: flex;
   align-items: center;

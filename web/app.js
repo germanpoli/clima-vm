@@ -54,6 +54,8 @@ const WMO_LABELS = {
 };
 
 const RISK_ORDER = { bajo: 0, moderado: 1, alto: 2 };
+const DEFAULT_POLICY = { version: "v1", ml_moderate_pct: 20, ml_high_pct: 40 };
+const SMN_ACP_URL = "https://www.smn.gob.ar/avisos_a_corto_plazo";
 const CHART_META = {
   probml: { title: "Probabilidad Roca (próx. 3h) · %", key: "prob_tormenta_3h_pct", color: "#dc2626", type: "bar", fixedMax: 100 },
   temp: { title: "Temperatura horaria · °C", key: "temperatura_c", color: "#2563eb", type: "area" },
@@ -72,6 +74,8 @@ const LOCAL_ZONES = [
 let allRows = [];
 let dayRows = [];
 let lastPayload = null;
+let currentPolicy = { ...DEFAULT_POLICY };
+let lastLoadedDay = null;
 let selected = 0;
 let kind = "probml";
 let viewMode = localStorage.getItem("clima_vm_mode") === "tecnico" ? "tecnico" : "vecino";
@@ -174,6 +178,46 @@ function currentLocalDayAndHour() {
   return { day: localDayFmt.format(now), hour: `${localHourFmt.format(now).padStart(2, "0")}:00` };
 }
 
+function nextDayIso(day) {
+  const dt = new Date(`${day}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + 1);
+  return dt.toISOString().slice(0, 10);
+}
+
+function rainIntervalLabel(hourStr) {
+  const hr = parseInt(String(hourStr).slice(0, 2), 10);
+  if (!Number.isFinite(hr)) return "";
+  const start = (hr + 23) % 24;
+  return `${String(start).padStart(2, "0")}–${String(hr).padStart(2, "0")} h`;
+}
+
+function computeDailyRain(day, rows) {
+  // En Open-Meteo la precipitación de H:00 corresponde a la hora precedente (H-1..H).
+  // Para el día D se suman 01:00..23:00 de D y 00:00 de D+1 (tramo 23–00 de D).
+  const nextDay = nextDayIso(day);
+  const matching = rows.filter(
+    (r) =>
+      Number.isFinite(r.precipitacion_mm) &&
+      ((r.day === day && r.hour !== "00:00") || (r.day === nextDay && r.hour === "00:00"))
+  );
+  const totalMm = matching.reduce((acc, r) => acc + r.precipitacion_mm, 0);
+  return { totalMm, coveredHours: matching.length };
+}
+
+function classifyRisk(r, policy = currentPolicy) {
+  const mlPct = r.prob_tormenta_3h_pct;
+  const hi = Number.isFinite(policy?.ml_high_pct) ? policy.ml_high_pct : DEFAULT_POLICY.ml_high_pct;
+  const mod = Number.isFinite(policy?.ml_moderate_pct) ? policy.ml_moderate_pct : DEFAULT_POLICY.ml_moderate_pct;
+  const level =
+    r.nivel_riesgo_tormenta === "alto" || (Number.isFinite(mlPct) && mlPct >= hi)
+      ? "alto"
+      : r.nivel_riesgo_tormenta === "moderado" || (Number.isFinite(mlPct) && mlPct >= mod)
+        ? "moderado"
+        : "bajo";
+  const severeEvidence = Number.isFinite(r.codigo_tiempo_wmo) && r.codigo_tiempo_wmo >= 96;
+  return { level, severeEvidence, hi, mod };
+}
+
 function renderDay() {
   const day = $("day").value;
   dayRows = allRows.filter((r) => r.day === day);
@@ -182,7 +226,7 @@ function renderDay() {
   const { day: todayStr, hour: nowHourStr } = currentLocalDayAndHour();
   const isToday = day === todayStr;
 
-  const rainSum = dayRows.reduce((acc, r) => acc + (Number.isFinite(r.precipitacion_mm) ? r.precipitacion_mm : 0), 0);
+  const { totalMm: rainSum, coveredHours: rainHours } = computeDailyRain(day, allRows);
   const maxProb = peakBy(dayRows, "prob_precipitacion_pct");
   const maxGust = peakBy(dayRows, "rafaga_kmh");
   const maxCape = peakBy(dayRows, "cape_j_kg");
@@ -190,10 +234,13 @@ function renderDay() {
 
   $("heroDate").textContent = (isToday ? "Hoy · " : "") + formatDayName(day);
 
-  $("kpiRain").innerHTML = `${n(rainSum)} <small>mm</small>`;
+  $("kpiRain").innerHTML = rainHours > 0 ? `${n(rainSum)} <small>mm</small>` : `— <small>mm</small>`;
+  const rainCovNote = rainHours > 0 && rainHours < 24 ? ` · parcial (${rainHours}/24 h)` : "";
   $("kpiRainNote").textContent = maxProb
-    ? `Prob. máx. ${nInt(maxProb.prob_precipitacion_pct)}% (${maxProb.hour})`
-    : "Sin datos";
+    ? `Prob. máx. ${nInt(maxProb.prob_precipitacion_pct)}% (${maxProb.hour})${rainCovNote}`
+    : rainHours > 0
+      ? `Cobertura ${rainHours}/24 h`
+      : "Sin datos";
 
   $("kpiGust").innerHTML = `${n(maxGust?.rafaga_kmh)} <small>km/h</small>`;
   $("kpiGustNote").textContent = maxGust ? `Pico previsto a las ${maxGust.hour} h` : "Sin datos";
@@ -204,21 +251,22 @@ function renderDay() {
   $("kpiPres").innerHTML = `${signed(minDpres?.delta_presion_1h)} <small>hPa</small>`;
   $("kpiPresNote").textContent = minDpres ? `Mayor caída en 1h a las ${minDpres.hour} h` : "Sin datos";
 
-  // Pico de riesgo del día (priorizando probabilidad ML si está disponible)
+  // Pico de riesgo del día (usando la política única)
   const worstRow = dayRows.reduce((best, r) => {
     if (!best) return r;
     const pR = Number.isFinite(r.prob_tormenta_3h_pct) ? r.prob_tormenta_3h_pct : -1;
     const pB = Number.isFinite(best.prob_tormenta_3h_pct) ? best.prob_tormenta_3h_pct : -1;
     if (pR >= 0 && pB >= 0 && Math.abs(pR - pB) >= 1) return pR > pB ? r : best;
-    const diff = RISK_ORDER[r.nivel_riesgo_tormenta] - RISK_ORDER[best.nivel_riesgo_tormenta];
+    const diff = RISK_ORDER[classifyRisk(r).level] - RISK_ORDER[classifyRisk(best).level];
     if (diff !== 0) return diff > 0 ? r : best;
     return (r.cape_j_kg || 0) > (best.cape_j_kg || 0) ? r : best;
   }, null);
 
-  const highCount = dayRows.filter((r) => r.nivel_riesgo_tormenta === "alto").length;
-  const mlPeakStr = Number.isFinite(worstRow?.prob_tormenta_3h_pct) ? ` · ${n(worstRow.prob_tormenta_3h_pct)}% ML` : "";
+  const highCount = dayRows.filter((r) => classifyRisk(r).level === "alto").length;
+  const worstLevel = worstRow ? classifyRisk(worstRow).level : null;
+  const mlPeakStr = Number.isFinite(worstRow?.prob_tormenta_3h_pct) ? ` · ${n(worstRow.prob_tormenta_3h_pct)}% Roca` : "";
   $("dayPeakText").textContent = worstRow
-    ? `Riesgo ${worstRow.nivel_riesgo_tormenta}${mlPeakStr} a las ${worstRow.hour} h${highCount > 1 ? ` (${highCount} h en alto)` : ""}`
+    ? `Riesgo ${worstLevel}${mlPeakStr} a las ${worstRow.hour} h${highCount > 1 ? ` (${highCount} h en alto)` : ""}`
     : "Sin datos";
 
   const jumpBtn = $("jumpPeakBtn");
@@ -238,12 +286,13 @@ function renderDay() {
       btn.setAttribute("role", "option");
       btn.dataset.idx = String(i);
       const probLabel = r.prob_precipitacion_pct >= 15 ? `${nInt(r.prob_precipitacion_pct)}%` : "";
+      const effLevel = classifyRisk(r).level;
       btn.innerHTML = `
         <span class="hp-time">${isToday && r.hour === nowHourStr ? "Ahora" : r.hour.slice(0, 2) + "h"}</span>
         ${weatherSvg(r.codigo_tiempo_wmo, r.hour, 30)}
         <span class="hp-temp">${nInt(r.temperatura_c)}°</span>
         <span class="hp-prob">${probLabel}</span>
-        <i class="dot dot-${r.nivel_riesgo_tormenta}" title="Riesgo ${r.nivel_riesgo_tormenta} de tormenta"></i>
+        <i class="dot dot-${effLevel}" title="Riesgo ${effLevel} de tormenta"></i>
       `;
       btn.addEventListener("click", () => {
         selected = i;
@@ -257,12 +306,13 @@ function renderDay() {
   $("rows").replaceChildren(
     ...dayRows.map((r) => {
       const tr = document.createElement("tr");
+      const effLevel = classifyRisk(r).level;
       [
         r.hour,
         `${n(r.temperatura_c)} °C (${signed(r.delta_temp_1h)})`,
         `${n(r.presion_nivel_mar_hpa)} hPa (${signed(r.delta_presion_1h)})`,
         `${nInt(r.humedad_relativa_pct)} %`,
-        `${n(r.precipitacion_mm)} mm`,
+        `${n(r.precipitacion_mm)} mm (${rainIntervalLabel(r.hour)})`,
         `${nInt(r.prob_precipitacion_pct)} %`,
         `${n(r.rafaga_kmh)} km/h`,
         `${nInt(r.cape_j_kg)}`,
@@ -274,7 +324,7 @@ function renderDay() {
         tr.append(td);
       });
       const tdRisk = document.createElement("td");
-      tdRisk.innerHTML = `<span class="pill-sm risk-${r.nivel_riesgo_tormenta}">${r.nivel_riesgo_tormenta}</span>`;
+      tdRisk.innerHTML = `<span class="pill-sm risk-${effLevel}">${effLevel}</span>`;
       tr.append(tdRisk);
       return tr;
     })
@@ -310,37 +360,35 @@ function renderHour(scrollStrip = false) {
     <span>Mín <b>${n(minT)}°</b></span>
     <span>Humedad <b>${nInt(r.humedad_relativa_pct)}%</b></span>
     <span>Viento <b>${n(r.viento_kmh)} km/h</b></span>
-    <span>Lluvia <b>${n(r.precipitacion_mm)} mm</b> (${nInt(r.prob_precipitacion_pct)}%)</span>
+    <span>Lluvia (${rainIntervalLabel(r.hour)}) <b>${n(r.precipitacion_mm)} mm</b> (${nInt(r.prob_precipitacion_pct)}%)</span>
   `;
 
   $("stormHourTag").textContent = isNow ? `Ahora (${r.hour})` : `${r.hour} ART`;
   const badge = $("riskBadge");
   const mlPct = r.prob_tormenta_3h_pct;
-  const effectiveLevel =
-    r.nivel_riesgo_tormenta === "alto" || (Number.isFinite(mlPct) && mlPct >= 45)
-      ? "alto"
-      : r.nivel_riesgo_tormenta === "moderado" || (Number.isFinite(mlPct) && mlPct >= 20)
-        ? "moderado"
-        : "bajo";
+  const { level: effectiveLevel, severeEvidence, hi, mod } = classifyRisk(r);
   badge.className = `risk-headline risk-${effectiveLevel}`;
-  badge.textContent =
-    effectiveLevel === "alto"
-      ? "Alerta: posible tormenta fuerte"
-      : effectiveLevel === "moderado"
-        ? "Atención: tiempo inestable"
-        : "Todo tranquilo por ahora";
+  if (effectiveLevel === "alto") {
+    badge.textContent = severeEvidence
+      ? "Alerta: tormenta con señal severa / granizo"
+      : "Probabilidad elevada de tormenta (próx. 3h)";
+  } else if (effectiveLevel === "moderado") {
+    badge.textContent = isNow ? "Atención: tiempo inestable" : "Atención: inestabilidad prevista";
+  } else {
+    badge.textContent = isNow ? "Riesgo bajo por ahora" : "Riesgo bajo para esta hora";
+  }
 
   if (Number.isFinite(mlPct)) {
     $("mlProbBox").hidden = false;
     $("mlProbValue").textContent = `${n(mlPct)} %`;
     const bar = $("mlProbBar");
     bar.style.width = `${Math.max(2, Math.min(100, mlPct))}%`;
-    bar.className = `ml-prob-bar ${mlPct >= 40 ? "ml-alto" : mlPct >= 20 ? "ml-moderado" : "ml-bajo"}`;
+    bar.className = `ml-prob-bar ${mlPct >= hi ? "ml-alto" : mlPct >= mod ? "ml-moderado" : "ml-bajo"}`;
     $("mlProbPlain").textContent =
-      mlPct >= 40
-        ? "Roca detecta probabilidad elevada de tormenta en las próximas 3 horas. Conviene resguardarse y mirar el mapa."
-        : mlPct >= 20
-          ? "Roca marca señales moderadas: no es seguro que llueva, pero conviene seguir la evolución."
+      mlPct >= hi
+        ? "Roca estima probabilidad elevada de tormenta en las próximas 3 horas (no mide severidad por sí solo; revisá avisos oficiales del SMN)."
+        : mlPct >= mod
+          ? "Roca marca señales moderadas para las próximas 3 horas: no es seguro que llueva, pero conviene seguir la evolución."
           : "Roca estima probabilidad baja de tormenta en las próximas 3 horas.";
   } else {
     $("mlProbBox").hidden = true;
@@ -532,7 +580,8 @@ function isAcpActive(acp) {
 }
 
 function renderMapAndZones(smn) {
-  const acpAll = smn?.acp_recent || smn?.acp_villa_mercedes || [];
+  const acpVerified = smn?.acp_status === "ok";
+  const acpAll = acpVerified ? smn?.acp_recent || smn?.acp_villa_mercedes || [] : [];
   const showRecent = $("showRecentAcpToggle")?.checked;
   const activeAcps = acpAll.filter(isAcpActive);
   const displayedAcps = showRecent ? acpAll : activeAcps;
@@ -549,17 +598,30 @@ function renderMapAndZones(smn) {
     ...zoneStatus.map((z) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      const cls = z.activeHits.length ? "zone-alto" : z.hits.length ? "zone-moderado" : "zone-bajo";
+      const cls = !acpVerified
+        ? "zone-unverified"
+        : z.activeHits.length
+          ? "zone-alto"
+          : z.hits.length
+            ? "zone-moderado"
+            : "zone-bajo";
+      const dotCls = !acpVerified
+        ? "dot-unverified"
+        : z.activeHits.length
+          ? "dot-alto"
+          : z.hits.length
+            ? "dot-moderado"
+            : "dot-bajo";
       btn.className = `zone-chip ${cls}`;
-      const statusTxt = z.activeHits.length
-        ? `Aviso SMN N° ${z.activeHits[0].aviso_numero} vigente`
-        : z.hits.length
-          ? `Alcanzada por ACP N° ${z.hits[0].aviso_numero} (reciente)`
-          : "Sin aviso SMN activo";
+      const statusTxt = !acpVerified
+        ? "No pudimos verificar avisos SMN"
+        : z.activeHits.length
+          ? `Punto dentro de ACP SMN N° ${z.activeHits[0].aviso_numero} (vigente)`
+          : z.hits.length
+            ? `Punto dentro de ACP N° ${z.hits[0].aviso_numero} (reciente)`
+            : "Sin avisos activos verificados";
       btn.innerHTML = `
-        <span class="zc-head"><i class="dot ${
-          z.activeHits.length ? "dot-alto" : z.hits.length ? "dot-moderado" : "dot-bajo"
-        }"></i><strong>${z.short}</strong></span>
+        <span class="zc-head"><i class="dot ${dotCls}"></i><strong>${z.short}</strong></span>
         <span class="zc-status">${statusTxt}</span>
       `;
       btn.addEventListener("click", () => {
@@ -572,11 +634,15 @@ function renderMapAndZones(smn) {
     })
   );
 
-  $("mapFootnote").textContent = activeAcps.length
-    ? `Hay ${activeAcps.length} aviso(s) oficial(es) SMN vigente(s). Los polígonos rojos marcan el epicentro oficial de tormenta/granizo.`
-    : showRecent && displayedAcps.length
-      ? `Mostrando ${displayedAcps.length} aviso(s) SMN registrados recientemente en naranja punteado (como referencia histórica de trayectoria). No hay avisos vigentes en este momento.`
-      : "No hay avisos oficiales a corto plazo (ACP) vigentes en este momento sobre Villa Mercedes. Activá la casilla superior para ver el polígono del último aviso registrado (ej. tormenta del 12/12).";
+  if (!acpVerified) {
+    $("mapFootnote").innerHTML = `No pudimos verificar los avisos oficiales del SMN para esta zona. Consultá directamente <a href="${SMN_ACP_URL}" target="_blank" rel="noopener">Avisos a Corto Plazo del SMN</a>.`;
+  } else {
+    $("mapFootnote").textContent = activeAcps.length
+      ? `Hay ${activeAcps.length} aviso(s) oficial(es) SMN vigente(s). El polígono marca el área del aviso y cada marcador indica un punto de referencia, no trayectoria ni certeza barrial.`
+      : showRecent && displayedAcps.length
+        ? `Mostrando ${displayedAcps.length} aviso(s) SMN registrados recientemente en naranja punteado (referencia histórica). Sin avisos vigentes verificados en este momento.`
+        : "Sin avisos oficiales a corto plazo (ACP) vigentes verificados para Villa Mercedes. Activá la casilla superior para ver avisos registrados recientemente.";
+  }
 
   if (typeof window.L === "undefined") return;
   if (!stormMap) {
@@ -681,24 +747,28 @@ function renderSmn(smn) {
   const card = $("smnCard");
   const banner = $("acpBanner");
   const obs = smn?.latest_observation;
-  const acps = smn?.acp_villa_mercedes || [];
+  const acpVerified = smn?.acp_status === "ok";
+  const acps = acpVerified ? smn?.acp_villa_mercedes || [] : [];
 
-  // Banner oficial si hay un ACP emitido en las últimas 3 horas para Villa Mercedes
-  const activeAcp = acps.find((a) => {
-    const dt = parseUtc(a.emitido_utc);
-    return dt && Date.now() - dt.getTime() <= 3 * 3600 * 1000;
-  });
-  if (activeAcp) {
+  // Banner oficial: 3 estados (vigente / sin verificar / oculto si verificado sin activos)
+  const activeAcp = acps.find(isAcpActive);
+  if (!acpVerified) {
     banner.hidden = false;
+    banner.className = "acp-banner acp-unverified";
+    banner.innerHTML = `<strong>No pudimos verificar los avisos oficiales del SMN:</strong> consultá <a href="${SMN_ACP_URL}" target="_blank" rel="noopener">Avisos a Corto Plazo SMN</a> directamente.`;
+  } else if (activeAcp) {
+    banner.hidden = false;
+    banner.className = "acp-banner";
     const dt = parseUtc(activeAcp.emitido_utc);
     banner.innerHTML = `<strong>Aviso a Corto Plazo SMN N° ${activeAcp.aviso_numero} (vigente · ${
       dt ? stampFmt.format(dt) + " ART" : activeAcp.emitido_local
     }):</strong> ${activeAcp.fenomeno || activeAcp.titulo}.`;
   } else {
     banner.hidden = true;
+    banner.className = "acp-banner";
   }
 
-  if (!obs && !acps.length) {
+  if (!obs && !acps.length && acpVerified) {
     card.hidden = true;
     return;
   }
@@ -714,15 +784,22 @@ function renderSmn(smn) {
       <div class="smn-stat"><span>Presión estación</span><b>${n(obs.presion_hpa)} hPa</b></div>
       <div class="smn-stat"><span>Visibilidad</span><b>${n(obs.visibilidad_km)} km</b></div>
     `;
+  } else if (smn?.obs_status === "unverified") {
+    $("smnWeatherTitle").textContent = "No pudimos verificar la observación oficial SMN";
+    $("smnTimeBadge").textContent = "Sin verificar";
+    $("smnTimeBadge").className = "freshness-pill stale";
+    $("smnStats").innerHTML = "";
   }
-  if (acps.length) {
+  if (!acpVerified) {
+    $("smnAcpNote").textContent = "No pudimos verificar los avisos a muy corto plazo (ACP) del SMN.";
+  } else if (acps.length) {
     const last = acps[0];
     const dt = parseUtc(last.emitido_utc);
     $("smnAcpNote").textContent = `Último ACP oficial SMN para Villa Mercedes: N° ${last.aviso_numero} (${
       dt ? stampFmt.format(dt) + " ART" : last.emitido_local
     }) — ${last.fenomeno || last.titulo}.`;
   } else {
-    $("smnAcpNote").textContent = "Sin avisos a muy corto plazo (ACP) registrados para Villa Mercedes.";
+    $("smnAcpNote").textContent = "Sin avisos a muy corto plazo (ACP) activos verificados para Villa Mercedes.";
   }
 }
 
@@ -747,6 +824,8 @@ async function loadGold(refresh = false) {
 
     const src = data.source;
     lastPayload = data;
+    currentPolicy = { ...DEFAULT_POLICY, ...(data.policy || {}) };
+    lastLoadedDay = todayStr;
     const captureDate = parseUtc(src.latest_capture_utc);
     const loadedDate = parseUtc(src.loaded_at_utc);
     updateFreshness(captureDate);
@@ -812,6 +891,22 @@ function bindEvents() {
   new ResizeObserver(() => {
     if (dayRows.length) drawDetailChart($("detailChart"), CHART_META[kind]);
   }).observe($("content"));
+
+  const checkFreshnessOnResume = () => {
+    if (document.visibilityState === "hidden" || !lastPayload) return;
+    const expiresAt = parseUtc(lastPayload.source?.expires_at_utc);
+    const { day: nowDay } = currentLocalDayAndHour();
+    const expired = Boolean(expiresAt && Date.now() >= expiresAt.getTime());
+    const dayChanged = Boolean(lastLoadedDay && nowDay !== lastLoadedDay);
+    if (expired || dayChanged) {
+      loadGold(false);
+    } else {
+      updateFreshness(parseUtc(lastPayload.source?.latest_capture_utc));
+    }
+  };
+  document.addEventListener("visibilitychange", checkFreshnessOnResume);
+  window.addEventListener("focus", checkFreshnessOnResume);
+  window.addEventListener("online", () => loadGold(true));
 }
 
 bindEvents();
