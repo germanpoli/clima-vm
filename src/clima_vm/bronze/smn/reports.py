@@ -14,11 +14,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
+from clima_vm.environment import Environment, add_env_argument
+
 PRODUCTS = {
-    "acp": ("https://ssl.smn.gob.ar/feeds/avisocorto_GeoRSS.xml", "clima_vm.bronze.smn_acp_raw", "feed.xml"),
+    "acp": ("https://ssl.smn.gob.ar/feeds/avisocorto_GeoRSS.xml", "smn_acp_raw", "feed.xml"),
     "observaciones": (
         "https://ssl.smn.gob.ar/dpd/zipopendata.php?dato=tiepre",
-        "clima_vm.bronze.smn_observaciones_raw",
+        "smn_observaciones_raw",
         "estado.zip",
     ),
 }
@@ -156,10 +158,12 @@ def capture(product, persist_cache=True):
     return id_, row, body
 
 
-def persist(spark, product, id_, row=None, body=None):
+def persist(spark, product, id_, row=None, body=None, *, env: Environment):
+    env = Environment(env)
     if not re.fullmatch(r"[0-9a-f]{64}", id_):
         raise ValueError("Identificador inválido")
-    url, table, filename = PRODUCTS[product]
+    url, table_name, filename = PRODUCTS[product]
+    table = env.table("bronze", table_name)
     if row is None or body is None:
         folder = STORE / product / id_
         row = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
@@ -211,6 +215,7 @@ def persist(spark, product, id_, row=None, body=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("product", choices=PRODUCTS)
     parser.add_argument("--replay", help="Reintenta el artefacto local usando su identificador")
     parser.add_argument("--profile", default="DEFAULT")
@@ -230,7 +235,7 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        persist(session, args.product, artifact, row=row, body=body)
+        persist(session, args.product, artifact, row=row, body=body, env=args.env)
     finally:
         if not in_job:
             session.stop()

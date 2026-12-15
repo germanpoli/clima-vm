@@ -11,9 +11,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
-from databricks.connect import DatabricksSession
+from clima_vm.environment import Environment, add_env_argument
 
-TABLE = "clima_vm.bronze.smn_radar_raw"
 VIEWER = "https://radares.hidricosargentina.gob.ar/"
 RADAR = "RMA16"
 PRODUCT = "imagen_radar_png"
@@ -98,7 +97,9 @@ def fetch(url):
     return artifact
 
 
-def persist(spark, artifact):
+def persist(spark, artifact, *, env: Environment):
+    env = Environment(env)
+    table = env.table("bronze", "smn_radar_raw")
     if not re.fullmatch(r"[0-9a-f]{64}", artifact):
         raise ValueError("Identificador de artefacto inválido")
     folder = CAPTURES / artifact
@@ -116,15 +117,15 @@ def persist(spark, artifact):
     ):
         raise ValueError("La copia local no coincide con su identificador o metadatos")
     row.update(fetched_at_utc=datetime.fromisoformat(row["fetched_at_utc"]), payload=payload)
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {TABLE} ({DDL}) USING DELTA").collect()
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} ({DDL}) USING DELTA").collect()
     spark.createDataFrame([row], schema=DDL).createOrReplaceTempView("vm_smn_radar_frame")
     metrics = spark.sql(f"""
-        MERGE INTO {TABLE} t USING vm_smn_radar_frame s ON t.artifact_id = s.artifact_id
+        MERGE INTO {table} t USING vm_smn_radar_frame s ON t.artifact_id = s.artifact_id
         WHEN NOT MATCHED THEN INSERT *
     """).collect()
     stored = spark.sql(
         f"""SELECT sha2(payload,256) AS digest, payload_sha256, length(payload) AS bytes,
-                           source_url, frame_time_label FROM {TABLE} WHERE artifact_id = :id""",
+                           source_url, frame_time_label FROM {table} WHERE artifact_id = :id""",
         args={"id": artifact},
     ).collect()
     if len(stored) != 1 or (
@@ -138,7 +139,7 @@ def persist(spark, artifact):
     print(
         json.dumps(
             {
-                "table": TABLE,
+                "table": table,
                 "artifact_id": artifact,
                 "png": str(folder / "frame.png"),
                 **stored[0].asDict(),
@@ -151,15 +152,19 @@ def persist(spark, artifact):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--profile", default="DEFAULT")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--url", help="URL observada del PNG de Villa Reynolds en el visor público")
     source.add_argument("--replay", help="Identificador guardado localmente")
     args = parser.parse_args()
+
+    from databricks.connect import DatabricksSession
+
     artifact_id = args.replay or fetch(args.url)
     print(f"Captura local {artifact_id}; reintento con --replay {artifact_id}", flush=True)
     session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        persist(session, artifact_id)
+        persist(session, artifact_id, env=args.env)
     finally:
         session.stop()

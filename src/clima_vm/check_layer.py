@@ -5,6 +5,8 @@ import json
 
 from pyspark.sql import SparkSession
 
+from clima_vm.environment import add_env_argument
+
 
 def quote_identifier(value: str) -> str:
     return "`" + value.replace("`", "``") + "`"
@@ -12,6 +14,7 @@ def quote_identifier(value: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--schema", required=True)
     args = parser.parse_args()
@@ -26,7 +29,7 @@ def main() -> None:
         "catalog": args.catalog,
         "schema": args.schema,
         "status": "ok",
-        "visible_tables": [row.tableName for row in tables],
+        "visible_tables": [row.tableName for row in tables if row.tableName.startswith("dev_") == bool(args.env.prefix)],
     }, ensure_ascii=True))
 
 

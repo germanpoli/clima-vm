@@ -1,9 +1,10 @@
 """Entrena y evalúa modelos probabilísticos baseline de tormenta (próximas 3h) en MLflow + Unity Catalog."""
 
+import argparse
 import json
 import math
-import os
 import warnings
+from itertools import pairwise
 
 import mlflow
 import mlflow.sklearn
@@ -29,11 +30,11 @@ from sklearn.metrics import (
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from clima_vm.environment import Environment, add_env_argument
+
 warnings.filterwarnings("ignore", category=UserWarning)
 
-DATASET_TABLE = "clima_vm.gold.dataset_tormentas_horario"
 EXPERIMENT_PATH = "/Users/yosoyelpoli@gmail.com/clima_vm/tormenta_prob_3h_baseline"
-MODEL_NAME = "clima_vm.gold.tormenta_prob_3h"
 TARGET_COL = "y_tormenta_prox_3h"
 
 BASE_FEATURES = [
@@ -72,7 +73,7 @@ def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> flo
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     ece = 0.0
     n = len(y_true)
-    for lo, hi in zip(bins[:-1], bins[1:]):
+    for lo, hi in pairwise(bins):
         mask = (y_prob >= lo) & (y_prob < hi if hi < 1.0 else y_prob <= hi)
         if mask.any():
             ece += (mask.sum() / n) * abs(float(y_true[mask].mean()) - float(y_prob[mask].mean()))
@@ -99,10 +100,14 @@ def evaluate_probs(y_true: np.ndarray, y_prob: np.ndarray, brier_ref: float) -> 
     }
 
 
-def run():
+def run(*, env: Environment):
+    env = Environment(env)
+    dataset_table = env.table("gold", "dataset_tormentas_horario")
+    model_name = env.model("tormenta_prob_3h")
+    experiment_path = env.experiment(EXPERIMENT_PATH)
     spark = SparkSession.builder.getOrCreate()
     pdf = (
-        spark.table(DATASET_TABLE)
+        spark.table(dataset_table)
         .select("hora_valida_utc", "hora_valida_local", "hora_del_dia", "mes", *BASE_FEATURES, TARGET_COL)
         .orderBy("hora_valida_utc")
         .toPandas()
@@ -129,7 +134,7 @@ def run():
     brier_ref = float(brier_score_loss(y_test, np.full_like(y_test, base_rate, dtype=float)))
 
     mlflow.set_registry_uri("databricks-uc")
-    mlflow.set_experiment(EXPERIMENT_PATH)
+    mlflow.set_experiment(experiment_path)
 
     candidates = {}
 
@@ -194,10 +199,11 @@ def run():
     best_brier = float("inf")
     best_run_id = None
 
-    with mlflow.start_run(run_name="storm_prob_3h_benchmark") as parent_run:
+    with mlflow.start_run(run_name="storm_prob_3h_benchmark"):
         mlflow.log_params(
             {
-                "dataset_table": DATASET_TABLE,
+                "env": env.value,
+                "dataset_table": dataset_table,
                 "target": TARGET_COL,
                 "n_total": n,
                 "n_train": len(train_df),
@@ -242,15 +248,18 @@ def run():
         mlflow.log_metric("best_test_brier_score", best_brier)
 
     # Registrar el mejor modelo en Unity Catalog con alias @challenger
-    reg = mlflow.register_model(f"runs:/{best_run_id}/model", MODEL_NAME)
+    reg = mlflow.register_model(f"runs:/{best_run_id}/model", model_name)
     client = MlflowClient()
-    client.set_registered_model_alias(MODEL_NAME, "challenger", reg.version)
+    client.set_registered_model_alias(model_name, "challenger", reg.version)
+    if env is Environment.DEV:
+        client.set_registered_model_alias(model_name, env.forecast_alias, reg.version)
 
     print(
         json.dumps(
             {
-                "experiment": EXPERIMENT_PATH,
-                "registered_model": MODEL_NAME,
+                "env": env.value,
+                "experiment": experiment_path,
+                "registered_model": model_name,
                 "version": reg.version,
                 "alias": "challenger",
                 "best_model": best_name,
@@ -268,4 +277,7 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
+    args = parser.parse_args()
+    run(env=args.env)

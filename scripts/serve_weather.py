@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,14 +14,11 @@ from urllib.parse import parse_qs, urlsplit
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.sql import Disposition, Format, StatementState
 
+from clima_vm.environment import Environment, add_env_argument
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
-GOLD_TABLE = "clima_vm.gold.pronostico_vigente_horario"
-SMN_OBS_TABLE = "clima_vm.silver.smn_observaciones"
-SMN_ACP_TABLE = "clima_vm.silver.smn_acp"
-GOLD_EVAL_TABLE = "clima_vm.gold.evaluacion_tormentas_vivo"
-
-GOLD_QUERY = f"""
+GOLD_QUERY = """
 SELECT
     location_id,
     CAST(hora_valida_utc AS STRING) AS hora_valida_utc,
@@ -50,7 +47,7 @@ FROM {GOLD_TABLE}
 ORDER BY hora_valida_local
 """.strip()
 
-SMN_OBS_QUERY = f"""
+SMN_OBS_QUERY = """
 SELECT
     wigos_id,
     estacion,
@@ -72,7 +69,7 @@ ORDER BY hora_observacion_local DESC
 LIMIT 1
 """.strip()
 
-SMN_ACP_QUERY = f"""
+SMN_ACP_QUERY = """
 SELECT
     aviso_numero,
     CAST(emitido_local AS STRING) AS emitido_local,
@@ -95,7 +92,7 @@ ORDER BY emitido_utc DESC
 LIMIT 10
 """.strip()
 
-GOLD_EVAL_QUERY = f"""
+GOLD_EVAL_QUERY = """
 SELECT
     CAST(hora_valida_local AS STRING) AS hora_valida_local,
     temperatura_c,
@@ -170,14 +167,14 @@ def resolve_warehouse(client: WorkspaceClient, warehouse_id: str | None) -> tupl
                 return wh.id, wh.name or wh.id
         raise RuntimeError(f"No se encontró el SQL Warehouse '{warehouse_id}'.")
     # Prioriza warehouses serverless/corriendo (por ejemplo Serverless Starter Warehouse).
-    preferred = sorted(
+    preferred = min(
         warehouses,
         key=lambda wh: (
             str(wh.state) != "State.RUNNING",
             not bool(wh.enable_serverless_compute),
             wh.name or "",
         ),
-    )[0]
+    )
     return preferred.id, preferred.name or preferred.id
 
 
@@ -196,7 +193,13 @@ def cast_value(col: str, raw: str | None):
 class GoldDataSource:
     """Consulta la tabla Gold vía Databricks SQL Statement Execution API con caché en memoria."""
 
-    def __init__(self, profile: str, warehouse_id: str | None = None):
+    def __init__(self, profile: str, warehouse_id: str | None = None, *, env: Environment):
+        env = Environment(env)
+        self.gold_table = env.table("gold", "pronostico_vigente_horario")
+        self.gold_query = GOLD_QUERY.format(GOLD_TABLE=self.gold_table)
+        self.obs_query = SMN_OBS_QUERY.format(SMN_OBS_TABLE=env.table("silver", "smn_observaciones"))
+        self.acp_query = SMN_ACP_QUERY.format(SMN_ACP_TABLE=env.table("silver", "smn_acp"))
+        self.eval_query = GOLD_EVAL_QUERY.format(GOLD_EVAL_TABLE=env.table("gold", "evaluacion_tormentas_vivo"))
         ensure_databricks_cli_in_path()
         self.profile = profile
         self.client = WorkspaceClient(profile=profile)
@@ -229,33 +232,33 @@ class GoldDataSource:
         return [{col: cast_value(col, val) for col, val in zip(columns, raw_row)} for raw_row in raw_rows]
 
     def _fetch_from_databricks(self) -> dict:
-        rows = self._run_query(GOLD_QUERY)
+        rows = self._run_query(self.gold_query)
         try:
-            obs_rows = self._run_query(SMN_OBS_QUERY)
+            obs_rows = self._run_query(self.obs_query)
             latest_obs = obs_rows[0] if obs_rows else None
-        except Exception:
+        except Exception:  # noqa: BLE001 - fuente complementaria opcional
             latest_obs = None
         try:
-            acp_rows = self._run_query(SMN_ACP_QUERY)
-        except Exception:
+            acp_rows = self._run_query(self.acp_query)
+        except Exception:  # noqa: BLE001 - fuente complementaria opcional
             acp_rows = []
         try:
-            eval_rows = self._run_query(GOLD_EVAL_QUERY)
-        except Exception:
+            eval_rows = self._run_query(self.eval_query)
+        except Exception:  # noqa: BLE001 - fuente complementaria opcional
             eval_rows = []
 
         fetched_values = sorted({r["fetched_at_utc"] for r in rows if r.get("fetched_at_utc")})
         model_versions = sorted({r["modelo_tormenta_version"] for r in rows if r.get("modelo_tormenta_version")})
         return {
             "source": {
-                "table": GOLD_TABLE,
+                "table": self.gold_table,
                 "warehouse_id": self.warehouse_id,
                 "warehouse_name": self.warehouse_name,
                 "profile": self.profile,
                 "row_count": len(rows),
                 "latest_capture_utc": fetched_values[-1] if fetched_values else None,
                 "ml_model": model_versions[-1] if model_versions else None,
-                "loaded_at_utc": datetime.now(timezone.utc).isoformat(),
+                "loaded_at_utc": datetime.now(UTC).isoformat(),
             },
             "smn": {
                 "latest_observation": latest_obs,
@@ -283,7 +286,7 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 payload = self.datasource.get_payload(force_refresh=refresh)
                 data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - límite HTTP
                 body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
                 self.send_response(503)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -305,13 +308,14 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--profile", default="DEFAULT")
     parser.add_argument("--warehouse-id", default=None)
     args = parser.parse_args()
 
-    datasource = GoldDataSource(profile=args.profile, warehouse_id=args.warehouse_id)
-    print(f"Conectado a Databricks ({datasource.warehouse_name}) · tabla {GOLD_TABLE}", flush=True)
+    datasource = GoldDataSource(profile=args.profile, warehouse_id=args.warehouse_id, env=args.env)
+    print(f"Conectado a Databricks ({datasource.warehouse_name}) · tabla {datasource.gold_table}", flush=True)
     # Precarga inicial para que la primera apertura en el navegador sea instantánea.
     initial = datasource.get_payload(force_refresh=True)
     print(f"Cargadas {initial['source']['row_count']} filas desde Gold.", flush=True)

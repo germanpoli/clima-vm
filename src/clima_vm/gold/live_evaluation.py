@@ -6,15 +6,16 @@ import os
 
 from pyspark.sql import functions as F
 
-GOLD_FORECAST = "clima_vm.gold.pronostico_vigente_horario"
-SILVER_SMN_OBS = "clima_vm.silver.smn_observaciones"
-SILVER_SMN_ACP = "clima_vm.silver.smn_acp"
-GOLD_EVAL = "clima_vm.gold.evaluacion_tormentas_vivo"
+from clima_vm.environment import Environment, add_env_argument
 
 
-def build_live_evaluation(spark):
-    fc = spark.table(GOLD_FORECAST).where(F.col("location_id") == "villa_mercedes_centro")
-    obs = spark.table(SILVER_SMN_OBS).select(
+def build_live_evaluation(spark, *, env: Environment):
+    env = Environment(env)
+    gold_forecast = env.table("gold", "pronostico_vigente_horario")
+    silver_smn_obs = env.table("silver", "smn_observaciones")
+    silver_smn_acp = env.table("silver", "smn_acp")
+    fc = spark.table(gold_forecast).where(F.col("location_id") == "villa_mercedes_centro")
+    obs = spark.table(silver_smn_obs).select(
         F.date_trunc("hour", "hora_observacion_utc").alias("hora_valida_utc"),
         F.col("wigos_id").alias("obs_wigos_id"),
         F.col("estacion").alias("obs_estacion"),
@@ -29,11 +30,15 @@ def build_live_evaluation(spark):
         F.col("fetched_at_utc").alias("obs_fetched_at_utc"),
     )
 
-    acp_vm = spark.table(SILVER_SMN_ACP).where(F.col("afecta_villa_mercedes")).select(
-        F.col("aviso_numero").alias("acp_numero"),
-        F.col("emitido_utc").alias("acp_emitido_utc"),
-        F.col("menciona_granizo").alias("acp_menciona_granizo"),
-        F.col("fenomeno").alias("acp_fenomeno"),
+    acp_vm = (
+        spark.table(silver_smn_acp)
+        .where(F.col("afecta_villa_mercedes"))
+        .select(
+            F.col("aviso_numero").alias("acp_numero"),
+            F.col("emitido_utc").alias("acp_emitido_utc"),
+            F.col("menciona_granizo").alias("acp_menciona_granizo"),
+            F.col("fenomeno").alias("acp_fenomeno"),
+        )
     )
 
     # Cruce exacto por hora entre pronóstico Gold y observación real SMN
@@ -101,17 +106,19 @@ def build_live_evaluation(spark):
     )
 
 
-def run(spark):
+def run(spark, *, env: Environment):
+    env = Environment(env)
+    gold_eval = env.table("gold", "evaluacion_tormentas_vivo")
     spark.sql("SET TIME ZONE 'UTC'")
-    eval_df = build_live_evaluation(spark)
+    eval_df = build_live_evaluation(spark, env=env)
     if eval_df.isEmpty():
-        print(json.dumps({"tabla": GOLD_EVAL, "filas_cruzadas": 0}))
+        print(json.dumps({"tabla": gold_eval, "filas_cruzadas": 0}))
         return
 
     eval_df.createOrReplaceTempView("vm_gold_eval_source")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {GOLD_EVAL} USING DELTA AS SELECT * FROM vm_gold_eval_source WHERE FALSE")
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {gold_eval} USING DELTA AS SELECT * FROM vm_gold_eval_source WHERE FALSE")
     metrics = spark.sql(f"""
-        MERGE INTO {GOLD_EVAL} AS t
+        MERGE INTO {gold_eval} AS t
         USING vm_gold_eval_source AS s
         ON t.location_id = s.location_id AND t.hora_valida_utc = s.hora_valida_utc
         WHEN MATCHED THEN UPDATE SET *
@@ -119,7 +126,7 @@ def run(spark):
     """).collect()
 
     summary = (
-        spark.table(GOLD_EVAL)
+        spark.table(gold_eval)
         .agg(
             F.count("*").alias("horas_evaluadas"),
             F.round(F.avg("abs_error_temp_c"), 2).alias("mae_temp_c"),
@@ -129,11 +136,12 @@ def run(spark):
         .first()
         .asDict()
     )
-    print(json.dumps({"tabla": GOLD_EVAL, "merge": [r.asDict() for r in metrics], **summary}))
+    print(json.dumps({"tabla": gold_eval, "merge": [r.asDict() for r in metrics], **summary}))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
     in_job = bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
@@ -146,7 +154,7 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        run(session)
+        run(session, env=args.env)
     finally:
         if not in_job:
             session.stop()

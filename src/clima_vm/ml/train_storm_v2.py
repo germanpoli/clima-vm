@@ -1,8 +1,10 @@
 """Entrena el modelo v2 (@challenger) con ingeniería de features físicas, TimeSeriesSplit y ensamble calibrado."""
 
+import argparse
 import json
 import math
 import warnings
+from itertools import pairwise
 
 import mlflow
 import mlflow.sklearn
@@ -35,11 +37,11 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from clima_vm.environment import Environment, add_env_argument
+
 warnings.filterwarnings("ignore", category=UserWarning)
 
-DATASET_TABLE = "clima_vm.gold.dataset_tormentas_horario"
 EXPERIMENT_PATH = "/Users/yosoyelpoli@gmail.com/clima_vm/tormenta_prob_3h_baseline"
-MODEL_NAME = "clima_vm.gold.tormenta_prob_3h"
 TARGET_COL = "y_tormenta_prox_3h"
 
 RAW_COLS = [
@@ -87,7 +89,7 @@ FEATURE_COLS_V2 = RAW_COLS + [
 
 
 def engineer_features_v2(df: pd.DataFrame) -> pd.DataFrame:
-    """Construye features físicas convectivas usando SOLO las 10 variables disponibles en producción."""
+    """Construye features físicas usando las 10 variables disponibles en la ingesta en vivo."""
     out = df.sort_values("hora_valida_utc").reset_index(drop=True).copy()
 
     # Tendencias térmicas, báricas y de humedad (1h, 3h, 6h)
@@ -138,7 +140,7 @@ def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> flo
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     ece = 0.0
     n = len(y_true)
-    for lo, hi in zip(bins[:-1], bins[1:]):
+    for lo, hi in pairwise(bins):
         mask = (y_prob >= lo) & (y_prob < hi if hi < 1.0 else y_prob <= hi)
         if mask.any():
             ece += (mask.sum() / n) * abs(float(y_true[mask].mean()) - float(y_prob[mask].mean()))
@@ -178,10 +180,14 @@ def cv_timeseries_pr_auc(estimator_fn, X: pd.DataFrame, y: np.ndarray, n_splits:
     return float(np.mean(scores)) if scores else 0.0
 
 
-def run():
+def run(*, env: Environment):
+    env = Environment(env)
+    dataset_table = env.table("gold", "dataset_tormentas_horario")
+    model_name = env.model("tormenta_prob_3h")
+    experiment_path = env.experiment(EXPERIMENT_PATH)
     spark = SparkSession.builder.getOrCreate()
     pdf = (
-        spark.table(DATASET_TABLE)
+        spark.table(dataset_table)
         .select("hora_valida_utc", "hora_valida_local", "hora_del_dia", "mes", *RAW_COLS, TARGET_COL)
         .orderBy("hora_valida_utc")
         .toPandas()
@@ -203,7 +209,7 @@ def run():
     brier_ref = float(brier_score_loss(y_test, np.full_like(y_test, base_rate, dtype=float)))
 
     mlflow.set_registry_uri("databricks-uc")
-    mlflow.set_experiment(EXPERIMENT_PATH)
+    mlflow.set_experiment(experiment_path)
 
     # 1. HistGradientBoosting v2 (regularizado para evitar overfitting en primavera/verano)
     hgb_reg = HistGradientBoostingClassifier(
@@ -335,7 +341,8 @@ def run():
             {
                 "version_tag": "v2_features_fisicas",
                 "n_features": len(FEATURE_COLS_V2),
-                "dataset_table": DATASET_TABLE,
+                "env": env.value,
+                "dataset_table": dataset_table,
                 "target": TARGET_COL,
                 "climatology_brier_test": round(brier_ref, 6),
             }
@@ -382,18 +389,19 @@ def run():
         mlflow.log_metric("best_v2_test_brier_score", best_brier)
         mlflow.log_param("top_10_features_val", json.dumps([[k, round(v, 4)] for k, v in top_feats]))
 
-    # Registrar como nueva versión (@challenger) en Unity Catalog sin tocar @prod
-    reg = mlflow.register_model(f"runs:/{best_run_id}/model", MODEL_NAME)
+    # Registrar el candidato en Unity Catalog en el entorno seleccionado.
+    reg = mlflow.register_model(f"runs:/{best_run_id}/model", model_name)
     client = MlflowClient()
-    client.set_registered_model_alias(MODEL_NAME, "challenger", reg.version)
+    client.set_registered_model_alias(model_name, "challenger", reg.version)
 
     print(
         json.dumps(
             {
-                "registered_model": MODEL_NAME,
+                "env": env.value,
+                "experiment": experiment_path,
+                "registered_model": model_name,
                 "new_version": reg.version,
                 "alias_updated": "challenger",
-                "prod_untouched": "version 1",
                 "best_model_v2": best_name,
                 "top_10_features_val": [[k, round(v, 4)] for k, v in top_feats],
                 "results": sorted(results, key=lambda r: r["brier_score"]),
@@ -404,4 +412,7 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
+    args = parser.parse_args()
+    run(env=args.env)

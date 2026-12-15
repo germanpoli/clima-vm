@@ -11,6 +11,9 @@ sync:
     - "*.bak"
 
 variables:
+  schedule_status:
+    description: Los horarios se activan únicamente en producción
+    default: PAUSED
   catalog:
     description: Catalogo de Unity Catalog
     default: clima_vm
@@ -32,6 +35,8 @@ targets:
       host: https://dbc-6eb5bcc7-a40e.cloud.databricks.com
   prod:
     mode: production
+    variables:
+      schedule_status: UNPAUSED
     workspace:
       host: https://dbc-6eb5bcc7-a40e.cloud.databricks.com
       root_path: /Workspace/Users/yosoyelpoli@gmail.com/.bundle/${bundle.name}/${bundle.target}

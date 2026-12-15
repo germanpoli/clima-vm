@@ -18,8 +18,8 @@ from pyspark.sql.types import (
     StructType,
 )
 
-BRONZE = "clima_vm.bronze.smn_observaciones_raw"
-SILVER = "clima_vm.silver.smn_observaciones"
+from clima_vm.environment import Environment, add_env_argument
+
 LOCAL_ZONE = "America/Argentina/San_Luis"
 STATION_MATCH = "villa reynolds"
 WIGOS_ID = "0-20000-0-87448"
@@ -217,18 +217,21 @@ def transform(spark, bronze_df):
     )
 
 
-def run(spark):
+def run(spark, *, env: Environment):
+    env = Environment(env)
+    bronze = env.table("bronze", "smn_observaciones_raw")
+    silver = env.table("silver", "smn_observaciones")
     spark.sql("SET TIME ZONE 'UTC'")
-    version = spark.sql(f"DESCRIBE HISTORY {BRONZE} LIMIT 1").first()["version"]
-    bronze_df = spark.read.option("versionAsOf", version).table(BRONZE)
+    version = spark.sql(f"DESCRIBE HISTORY {bronze} LIMIT 1").first()["version"]
+    bronze_df = spark.read.option("versionAsOf", version).table(bronze)
     silver_df = transform(spark, bronze_df)
     if silver_df.isEmpty():
         raise ValueError("Bronze no contiene observaciones válidas de Villa Reynolds")
 
     silver_df.createOrReplaceTempView("vm_silver_smn_obs_source")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {SILVER} USING DELTA AS SELECT * FROM vm_silver_smn_obs_source WHERE FALSE")
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {silver} USING DELTA AS SELECT * FROM vm_silver_smn_obs_source WHERE FALSE")
     result = spark.sql(f"""
-        MERGE INTO {SILVER} AS t
+        MERGE INTO {silver} AS t
         USING vm_silver_smn_obs_source AS s
         ON t.wigos_id = s.wigos_id AND t.hora_observacion_local = s.hora_observacion_local
         WHEN MATCHED AND s.fetched_at_utc > t.fetched_at_utc THEN UPDATE SET *
@@ -236,7 +239,7 @@ def run(spark):
     """).collect()
 
     summary = (
-        spark.table(SILVER)
+        spark.table(silver)
         .agg(
             F.count("*").alias("filas"),
             F.min("hora_observacion_local").cast("string").alias("primera_hora_local"),
@@ -247,11 +250,12 @@ def run(spark):
         .first()
         .asDict()
     )
-    print(json.dumps({"tabla": SILVER, "version_bronze": version, "merge": [r.asDict() for r in result], **summary}))
+    print(json.dumps({"tabla": silver, "version_bronze": version, "merge": [r.asDict() for r in result], **summary}))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
     in_job = bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
@@ -264,7 +268,7 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        run(session)
+        run(session, env=args.env)
     finally:
         if not in_job:
             session.stop()

@@ -23,7 +23,7 @@ El interprete configurado es `${workspaceFolder}/.venv/Scripts/python.exe`.
 Python requerido: 3.12. Instalar las dependencias con `uv sync --dev`.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/check_remote_spark.py --profile DEFAULT --catalog clima_vm
+.\.venv\Scripts\python.exe scripts/check_remote_spark.py --env dev --profile DEFAULT --catalog clima_vm
 databricks bundle validate --target dev --profile DEFAULT --strict
 databricks bundle validate --target prod --profile DEFAULT --strict
 ```
@@ -41,14 +41,33 @@ compatible con el entorno Python del proyecto. Se conserva la version 5 ya
 configurada y comprobada en este workspace.
 `src/clima_vm/check_layer.py` contiene la comprobacion de acceso del job.
 
-Los destinos `dev` y `prod` tienen identidad y rutas de despliegue distintas,
-pero apuntan al mismo catalogo y los mismos tres esquemas: no hay aislamiento
-de datos entre entornos. La ingesta manual usa la tabla canónica de Bronze.
-Las variables del bundle se pueden sobreescribir por destino si se decide usar
-catalogos separados.
+Todos los módulos de ingesta, transformación, entrenamiento y consulta requieren
+`--env dev` o `--env prod`. Los jobs lo toman de `${bundle.target}` mediante
+[src/run_job.py](src/run_job.py). El [resolvedor](src/clima_vm/environment.py)
+mantiene los tres esquemas. El prefijo se aplica al nombre de tabla o modelo.
+También se separan los experimentos de MLflow. No hay sustitución de un entorno
+por otro cuando falta una tabla o un modelo.
 
-La validacion del bundle comprueba su configuracion; no ejecuta el job.
-El job de comprobación del bundle sigue pendiente de despliegue.
+| Destino | Ejemplo de tabla | Modelo operativo | Horarios del bundle |
+|---|---|---|---|
+| dev | `clima_vm.gold.dev_predicciones_emitidas` | `clima_vm.gold.dev_tormenta_prob_3h@baseline` | Pausados |
+| prod | `clima_vm.gold.predicciones_emitidas` | `clima_vm.gold.tormenta_prob_3h@prod` | Activos |
+
+Para preparar un desarrollo limpio, una vez autorizado, cargar los históricos de Open-Meteo e IEM
+con `--env dev`, construir `clima_vm.silver.historical_storm_dataset --env dev`
+y entrenar el modelo base en el job de desarrollo. El entrenamiento base establece
+`@baseline` únicamente en el modelo dev. Entrenar v2 puede cambiar `@challenger`
+sin alterar la firma utilizada por el pronóstico. En producción el entrenamiento
+sigue actualizando solo `@challenger`. La falta del modelo propio detiene la publicación.
+
+Para abrir la web local sobre los datos actuales de producción en modo de lectura,
+usar `.\.venv\Scripts\python.exe scripts/serve_weather.py --env prod`.
+Para pruebas locales apuntar a `--env dev`. Ver el [contrato de emisiones](src/clima_vm/gold/README.md)
+y las [pruebas sin sesión remota](tests/README.md).
+
+El aislamiento es de resolución de nombres en la aplicación. No cambia permisos de Unity Catalog.
+Las versiones previamente desplegadas conservan su comportamiento hasta actualizar el bundle.
+La validación comprueba configuración, sin desplegar ni ejecutar jobs.
 Ver [continue.md](continue.md) y [SEGUIMIENTO.md](SEGUIMIENTO.md).
 
 Documentacion oficial: [bundles](https://docs.databricks.com/aws/en/dev-tools/bundles/)

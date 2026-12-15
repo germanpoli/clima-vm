@@ -1,5 +1,7 @@
 # Pronósticos horarios de Villa Mercedes
 
+Los comandos de desarrollo usan `--env dev` y tablas `dev_*`. Las consultas con nombres sin prefijo ilustran producción. Para consultar datos de desarrollo agregá `dev_` al nombre de cada tabla.
+
 `clima_vm.silver.pronostico_horario` es una tabla Delta. Cada fila describe una hora de una captura del producto `forecast` en `villa_mercedes_centro`. La clave es `(ingest_id, hora_valida_utc)`. Así, dos descargas con pronósticos para la misma hora se pueden consultar por separado.
 
 ## Leer la tabla
@@ -21,7 +23,7 @@ ORDER BY fetched_at_utc;
 Desde la carpeta que contiene `databricks.yml`, con la CLI en PATH y el perfil DEFAULT autenticado:
 
 ```powershell
-.\.venv\Scripts\python.exe -m clima_vm.silver.forecast_hourly --profile DEFAULT
+.\.venv\Scripts\python.exe -m clima_vm.silver.forecast_hourly --env dev --profile DEFAULT
 ```
 
 El proceso lee una versión fija de Bronze, comprueba la huella del JSON, la continuidad horaria, la longitud de las series, los identificadores únicos y las unidades esperadas antes de escribir. Conserva los nulos meteorológicos como NULL y los informa por columna. Las unidades quedan explícitas en los nombres. La clave y el hash permiten volver a la respuesta original. Ante un cambio incompatible de unidades o del contrato, la actualización falla y permite revisar la captura.
@@ -36,13 +38,13 @@ Una reejecución en serie conserva las filas existentes mediante MERGE. Al termi
 - Origen: `clima_vm.bronze.smn_observaciones_raw` (boletín `tiepre`, estación **Villa Reynolds**, WIGOS `0-20000-0-87448`).
 - Clave natural: `(wigos_id, hora_observacion_local)` vía `MERGE` idempotente (conservando el reporte más reciente por hora).
 - Parsea temperatura, humedad, sensación térmica, visibilidad, dirección/velocidad de viento, presión, texto `tiempo_presente` y banderas booleanas `indica_tormenta`, `indica_lluvia`, `indica_granizo`.
-- Ejecución manual: `.\.venv\Scripts\python.exe -m clima_vm.silver.smn_observations --profile DEFAULT`.
+- Ejecución manual: `.\.venv\Scripts\python.exe -m clima_vm.silver.smn_observations --env dev --profile DEFAULT`.
 
 ### `clima_vm.silver.smn_acp`
 - Origen: `clima_vm.bronze.smn_acp_raw` (GeoRSS de Avisos a Muy Corto Plazo del SMN).
 - Clave natural: `(aviso_numero, emitido_utc)` vía `MERGE` idempotente, conservando `primera_captura_utc` y `ultima_captura_utc`.
 - Extrae fenómeno, banderas (`menciona_tormenta`, `menciona_granizo`, `menciona_rafagas`, `menciona_lluvias_intensas`), zonas afectadas y filtro espacial por polígono GeoRSS (`incluye_villa_mercedes_poligono`, `incluye_villa_reynolds_poligono`) más departamento (`menciona_gral_pedernera`) resumidos en `afecta_villa_mercedes`.
-- Ejecución manual: `.\.venv\Scripts\python.exe -m clima_vm.silver.smn_acp --profile DEFAULT`.
+- Ejecución manual: `.\.venv\Scripts\python.exe -m clima_vm.silver.smn_acp --env dev --profile DEFAULT`.
 
 ---
 

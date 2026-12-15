@@ -14,7 +14,12 @@ resources:
         - task_key: train_storm_baseline
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/ml/train_storm_baseline.py
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.ml.train_storm_baseline
+              - --env
+              - "${bundle.target}"
       environments:
         - environment_key: default
           spec:

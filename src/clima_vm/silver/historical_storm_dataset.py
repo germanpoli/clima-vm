@@ -7,11 +7,8 @@ import os
 from pyspark.sql import Window
 from pyspark.sql import functions as F
 
-BRONZE_OM = "clima_vm.bronze.open_meteo_historical_raw"
-BRONZE_METAR = "clima_vm.bronze.iem_metar_saor_raw"
-SILVER_OM = "clima_vm.silver.open_meteo_historico_horario"
-SILVER_METAR = "clima_vm.silver.metar_saor_horario"
-GOLD_DATASET = "clima_vm.gold.dataset_tormentas_horario"
+from clima_vm.environment import Environment, add_env_argument
+
 LOCAL_ZONE = "America/Argentina/San_Luis"
 
 OM_FIELDS = (
@@ -37,10 +34,14 @@ OM_FIELDS = (
 )
 
 
-def build_silver_open_meteo(spark):
+def build_silver_open_meteo(spark, *, env: Environment):
+    env = Environment(env)
+    bronze_om = env.table("bronze", "open_meteo_historical_raw")
+    silver_om = env.table("silver", "open_meteo_historico_horario")
+    source_view = f"vm_hist_om_source_{env.value}"
     series = ", ".join(f"{name}:ARRAY<{dtype}>" for name, _, _, dtype in OM_FIELDS)
     schema = f"latitude DOUBLE, longitude DOUBLE, utc_offset_seconds INT, hourly STRUCT<time:ARRAY<STRING>,{series}>"
-    bronze = spark.table(BRONZE_OM)
+    bronze = spark.table(bronze_om)
     parsed = bronze.withColumn("raw", F.from_json("payload_json", schema, {"mode": "FAILFAST"}))
     expanded = parsed.select("*", F.posexplode("raw.hourly.time").alias("pos", "time_iso"))
     utc = F.to_timestamp("time_iso")
@@ -62,15 +63,15 @@ def build_silver_open_meteo(spark):
         F.col("chunk_id").alias("source_chunk_id"),
         F.col("fetched_at_utc"),
     )
-    df.createOrReplaceTempView("vm_hist_om_source")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {SILVER_OM} USING DELTA AS SELECT * FROM vm_hist_om_source WHERE FALSE")
-    existing_cols = {c.name for c in spark.table(SILVER_OM).schema.fields}
+    df.createOrReplaceTempView(source_view)
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {silver_om} USING DELTA AS SELECT * FROM {source_view} WHERE FALSE")
+    existing_cols = {c.name for c in spark.table(silver_om).schema.fields}
     for _, dst, _, dtype in OM_FIELDS:
         if dst not in existing_cols:
-            spark.sql(f"ALTER TABLE {SILVER_OM} ADD COLUMNS ({dst} {dtype})").collect()
+            spark.sql(f"ALTER TABLE {silver_om} ADD COLUMNS ({dst} {dtype})").collect()
     metrics = spark.sql(f"""
-        MERGE INTO {SILVER_OM} AS t
-        USING vm_hist_om_source AS s
+        MERGE INTO {silver_om} AS t
+        USING {source_view} AS s
         ON t.location_id = s.location_id AND t.hora_valida_utc = s.hora_valida_utc
         WHEN MATCHED THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
@@ -78,8 +79,12 @@ def build_silver_open_meteo(spark):
     return [r.asDict() for r in metrics]
 
 
-def build_silver_metar(spark):
-    bronze = spark.table(BRONZE_METAR)
+def build_silver_metar(spark, *, env: Environment):
+    env = Environment(env)
+    bronze_metar = env.table("bronze", "iem_metar_saor_raw")
+    silver_metar = env.table("silver", "metar_saor_horario")
+    source_view = f"vm_hist_metar_source_{env.value}"
+    bronze = spark.table(bronze_metar)
     lines = bronze.select(
         "artifact_id",
         "station",
@@ -130,7 +135,6 @@ def build_silver_metar(spark):
     ).where(F.col("hora_utc").isNotNull())
 
     # Agregar a granularidad horaria (si hubo un SPECI con TS dentro de la hora, conservar indica_tormenta = True)
-    w_hour = Window.partitionBy("wigos_id", "hora_utc").orderBy(F.col("observado_utc").desc())
     hourly = (
         parsed.groupBy("wigos_id", "station", "hora_utc")
         .agg(
@@ -151,11 +155,11 @@ def build_silver_metar(spark):
         .withColumn("zona_horaria", F.lit(LOCAL_ZONE))
     )
 
-    hourly.createOrReplaceTempView("vm_hist_metar_source")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {SILVER_METAR} USING DELTA AS SELECT * FROM vm_hist_metar_source WHERE FALSE")
+    hourly.createOrReplaceTempView(source_view)
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {silver_metar} USING DELTA AS SELECT * FROM {source_view} WHERE FALSE")
     metrics = spark.sql(f"""
-        MERGE INTO {SILVER_METAR} AS t
-        USING vm_hist_metar_source AS s
+        MERGE INTO {silver_metar} AS t
+        USING {source_view} AS s
         ON t.wigos_id = s.wigos_id AND t.hora_utc = s.hora_utc
         WHEN MATCHED THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
@@ -163,9 +167,13 @@ def build_silver_metar(spark):
     return [r.asDict() for r in metrics]
 
 
-def build_gold_storm_dataset(spark):
-    om = spark.table(SILVER_OM)
-    metar = spark.table(SILVER_METAR).select(
+def build_gold_storm_dataset(spark, *, env: Environment):
+    env = Environment(env)
+    silver_om = env.table("silver", "open_meteo_historico_horario")
+    silver_metar = env.table("silver", "metar_saor_horario")
+    dataset_table = env.table("gold", "dataset_tormentas_horario")
+    om = spark.table(silver_om)
+    metar = spark.table(silver_metar).select(
         F.col("hora_utc").alias("hora_valida_utc"),
         F.col("indica_tormenta").alias("obs_tormenta"),
         F.col("indica_granizo").alias("obs_granizo"),
@@ -203,9 +211,9 @@ def build_gold_storm_dataset(spark):
         .withColumn("y_tormenta_prox_6h", F.max(F.col("obs_tormenta").cast("int")).over(w_next6))
     )
 
-    dataset.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(GOLD_DATASET)
+    dataset.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(dataset_table)
     summary = (
-        spark.table(GOLD_DATASET)
+        spark.table(dataset_table)
         .agg(
             F.count("*").alias("filas_dataset"),
             F.min("hora_valida_local").cast("string").alias("inicio_local"),
@@ -220,17 +228,20 @@ def build_gold_storm_dataset(spark):
     return summary
 
 
-def run(spark):
+def run(spark, *, env: Environment):
+    env = Environment(env)
+    dataset_table = env.table("gold", "dataset_tormentas_horario")
     spark.sql("SET TIME ZONE 'UTC'")
-    om_metrics = build_silver_open_meteo(spark)
-    metar_metrics = build_silver_metar(spark)
-    gold_summary = build_gold_storm_dataset(spark)
+    om_metrics = build_silver_open_meteo(spark, env=env)
+    metar_metrics = build_silver_metar(spark, env=env)
+    gold_summary = build_gold_storm_dataset(spark, env=env)
     print(
         json.dumps(
             {
                 "silver_open_meteo_merge": om_metrics,
                 "silver_metar_merge": metar_metrics,
-                "gold_dataset": GOLD_DATASET,
+                "env": env.value,
+                "gold_dataset": dataset_table,
                 **gold_summary,
             }
         )
@@ -239,6 +250,7 @@ def run(spark):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
     in_job = bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
@@ -251,7 +263,7 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        run(session)
+        run(session, env=args.env)
     finally:
         if not in_job:
             session.stop()

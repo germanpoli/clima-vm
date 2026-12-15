@@ -14,7 +14,12 @@ resources:
         - task_key: train_storm_v2
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/ml/train_storm_v2.py
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.ml.train_storm_v2
+              - --env
+              - "${bundle.target}"
       environments:
         - environment_key: default
           spec:

@@ -14,22 +14,46 @@ resources:
         - task_key: validate_bronze
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/check_layer.py
-            parameters: [--catalog, "${var.catalog}", --schema, "${var.bronze_schema}"]
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.check_layer
+              - --env
+              - "${bundle.target}"
+              - --catalog
+              - "${var.catalog}"
+              - --schema
+              - "${var.bronze_schema}"
         - task_key: validate_silver
           depends_on:
             - task_key: validate_bronze
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/check_layer.py
-            parameters: [--catalog, "${var.catalog}", --schema, "${var.silver_schema}"]
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.check_layer
+              - --env
+              - "${bundle.target}"
+              - --catalog
+              - "${var.catalog}"
+              - --schema
+              - "${var.silver_schema}"
         - task_key: validate_gold
           depends_on:
             - task_key: validate_silver
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/check_layer.py
-            parameters: [--catalog, "${var.catalog}", --schema, "${var.gold_schema}"]
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.check_layer
+              - --env
+              - "${bundle.target}"
+              - --catalog
+              - "${var.catalog}"
+              - --schema
+              - "${var.gold_schema}"
       environments:
         - environment_key: default
           spec:

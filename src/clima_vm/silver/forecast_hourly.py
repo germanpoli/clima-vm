@@ -6,8 +6,8 @@ import os
 
 from pyspark.sql import functions as F
 
-BRONZE = "clima_vm.bronze.open_meteo_raw"
-SILVER = "clima_vm.silver.pronostico_horario"
+from clima_vm.environment import Environment, add_env_argument
+
 LOCAL_ZONE = "America/Argentina/San_Luis"
 
 # Variable de la API, columna de Silver, unidad exigida y tipo de destino.
@@ -82,25 +82,28 @@ def transform(spark, captures):
     )
 
 
-def run(spark):
+def run(spark, *, env: Environment):
+    env = Environment(env)
+    bronze = env.table("bronze", "open_meteo_raw")
+    silver = env.table("silver", "pronostico_horario")
     spark.sql("SET TIME ZONE 'UTC'")
-    version = spark.sql(f"DESCRIBE HISTORY {BRONZE} LIMIT 1").first()["version"]
+    version = spark.sql(f"DESCRIBE HISTORY {bronze} LIMIT 1").first()["version"]
     captures = (
         spark.read.option("versionAsOf", version)
-        .table(BRONZE)
+        .table(bronze)
         .where((F.col("product") == "forecast") & (F.col("location_id") == "villa_mercedes_centro"))
     )
     hourly = transform(spark, captures)
     if hourly.isEmpty():
         raise ValueError("Bronze no contiene capturas de pronóstico para Villa Mercedes")
     hourly.createOrReplaceTempView("vm_silver_forecast_source")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {SILVER} USING DELTA AS SELECT * FROM vm_silver_forecast_source WHERE FALSE")
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {silver} USING DELTA AS SELECT * FROM vm_silver_forecast_source WHERE FALSE")
     result = spark.sql(f"""
-        MERGE INTO {SILVER} AS t USING vm_silver_forecast_source AS s
+        MERGE INTO {silver} AS t USING vm_silver_forecast_source AS s
         ON t.ingest_id = s.ingest_id AND t.hora_valida_utc = s.hora_valida_utc
         WHEN NOT MATCHED THEN INSERT *
     """).collect()
-    stored = spark.table(SILVER).join(captures.select("ingest_id"), "ingest_id", "left_semi").select(*hourly.columns)
+    stored = spark.table(silver).join(captures.select("ingest_id"), "ingest_id", "left_semi").select(*hourly.columns)
     if not hourly.exceptAll(stored).isEmpty() or not stored.exceptAll(hourly).isEmpty():
         raise RuntimeError("Las filas leídas desde Silver difieren de la transformación de Bronze")
     summary = (
@@ -114,11 +117,12 @@ def run(spark):
         .first()
         .asDict()
     )
-    print(json.dumps({"tabla": SILVER, "version_bronze": version, "merge": [r.asDict() for r in result], **summary}))
+    print(json.dumps({"tabla": silver, "version_bronze": version, "merge": [r.asDict() for r in result], **summary}))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
     in_job = bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
@@ -131,7 +135,7 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        run(session)
+        run(session, env=args.env)
     finally:
         if not in_job:
             session.stop()

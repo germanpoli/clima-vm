@@ -10,8 +10,9 @@ from datetime import UTC, date, datetime
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from clima_vm.environment import Environment, add_env_argument
+
 ENDPOINT = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
-TABLE = "clima_vm.bronze.iem_metar_saor_raw"
 STATION = "SAOR"
 WIGOS_ID = "0-20000-0-87448"
 SCHEMA = """
@@ -82,13 +83,15 @@ def fetch_metar_csv(start: date, end: date) -> dict:
     }
 
 
-def run(spark, start: date, end: date):
+def run(spark, start: date, end: date, *, env: Environment):
+    env = Environment(env)
+    table = env.table("bronze", "iem_metar_saor_raw")
     spark.sql("SET TIME ZONE 'UTC'")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {TABLE} ({SCHEMA}) USING DELTA").collect()
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} ({SCHEMA}) USING DELTA").collect()
     record = fetch_metar_csv(start, end)
     spark.createDataFrame([record], schema=SCHEMA).createOrReplaceTempView("vm_iem_metar_source")
     metrics = spark.sql(f"""
-        MERGE INTO {TABLE} AS t
+        MERGE INTO {table} AS t
         USING vm_iem_metar_source AS s
         ON t.artifact_id = s.artifact_id
         WHEN MATCHED AND t.payload_sha256 <> s.payload_sha256 THEN UPDATE SET *
@@ -97,7 +100,7 @@ def run(spark, start: date, end: date):
     print(
         json.dumps(
             {
-                "table": TABLE,
+                "table": table,
                 "station": STATION,
                 "start_date": start.isoformat(),
                 "end_date": end.isoformat(),
@@ -111,6 +114,7 @@ def run(spark, start: date, end: date):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--start-date", default="2025-09-01")
     parser.add_argument("--end-date", default="2026-12-12")
     parser.add_argument("--profile", default="DEFAULT")
@@ -125,7 +129,7 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        run(session, date.fromisoformat(args.start_date), date.fromisoformat(args.end_date))
+        run(session, date.fromisoformat(args.start_date), date.fromisoformat(args.end_date), env=args.env)
     finally:
         if not in_job:
             session.stop()

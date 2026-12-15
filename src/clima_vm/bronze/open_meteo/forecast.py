@@ -11,7 +11,8 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
-TABLE = "clima_vm.bronze.open_meteo_raw"
+from clima_vm.environment import Environment, add_env_argument
+
 ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 FIELDS = (
     "temperature_2m",
@@ -115,25 +116,27 @@ def capture(spark, origin):
     return record
 
 
-def persist(spark, record):
+def persist(spark, record, *, env: Environment):
+    env = Environment(env)
+    table = env.table("bronze", "open_meteo_raw")
     digest = hashlib.sha256(record["payload_json"].encode("utf-8")).hexdigest()
     if digest != record["payload_sha256"]:
         raise ValueError("La huella del JSON no coincide con la captura")
     summary = validate(record["payload_json"], json.loads(record["request_params_json"]))
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {TABLE} ({DDL}) USING DELTA").collect()
-    detail = spark.sql(f"DESCRIBE DETAIL {TABLE}").first()
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} ({DDL}) USING DELTA").collect()
+    detail = spark.sql(f"DESCRIBE DETAIL {table}").first()
     if detail["format"] != "delta":
         raise RuntimeError("El destino existente no es una tabla Delta")
     entry = dict(record, fetched_at_utc=datetime.fromisoformat(record["fetched_at_utc"]).astimezone(UTC))
     spark.createDataFrame([entry], schema=DDL).createOrReplaceTempView("clima_vm_bronze_capture")
     spark.sql(f"""
-        MERGE INTO {TABLE} AS dest USING clima_vm_bronze_capture AS src
+        MERGE INTO {table} AS dest USING clima_vm_bronze_capture AS src
         ON dest.ingest_id = src.ingest_id WHEN NOT MATCHED THEN INSERT *
     """).collect()
     rows = spark.sql(
         f"""
         SELECT sha2(payload_json, 256) AS digest, payload_sha256, product, location_id
-        FROM {TABLE} WHERE ingest_id = :id
+        FROM {table} WHERE ingest_id = :id
     """,
         args={"id": record["ingest_id"]},
     ).collect()
@@ -142,7 +145,7 @@ def persist(spark, record):
     print(
         json.dumps(
             {
-                "table": TABLE,
+                "table": table,
                 "format": detail["format"],
                 "ingest_id": record["ingest_id"],
                 "sha256": digest,
@@ -156,6 +159,7 @@ def persist(spark, record):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--profile", default="DEFAULT")
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--origin", choices=("local", "serverless"), default="serverless")
@@ -176,7 +180,7 @@ def main():
                 raise ValueError("El identificador del archivo difiere del solicitado")
         else:
             record = capture(spark, args.origin)
-        persist(spark, record)
+        persist(spark, record, env=args.env)
     finally:
         if not in_databricks_job():
             spark.stop()

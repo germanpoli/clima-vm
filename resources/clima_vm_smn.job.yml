@@ -9,7 +9,7 @@ resources:
       schedule:
         quartz_cron_expression: "0 5 * * * ?"
         timezone_id: "America/Argentina/San_Luis"
-        pause_status: UNPAUSED
+        pause_status: ${var.schedule_status}
       tags:
         aidevkit_project: ai-dev-kit
         project: clima_vm
@@ -18,34 +18,57 @@ resources:
         - task_key: bronze_smn_observaciones
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/bronze/smn/reports.py
+            python_file: ../src/run_job.py
             parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.bronze.smn.reports
+              - --env
+              - "${bundle.target}"
               - observaciones
         - task_key: silver_smn_observaciones
           depends_on:
             - task_key: bronze_smn_observaciones
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/silver/smn_observations.py
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.silver.smn_observations
+              - --env
+              - "${bundle.target}"
         - task_key: bronze_smn_acp
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/bronze/smn/reports.py
+            python_file: ../src/run_job.py
             parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.bronze.smn.reports
+              - --env
+              - "${bundle.target}"
               - acp
         - task_key: silver_smn_acp
           depends_on:
             - task_key: bronze_smn_acp
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/silver/smn_acp.py
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.silver.smn_acp
+              - --env
+              - "${bundle.target}"
         - task_key: gold_evaluacion_vivo
           depends_on:
             - task_key: silver_smn_observaciones
             - task_key: silver_smn_acp
           environment_key: default
           spark_python_task:
-            python_file: ../src/clima_vm/gold/live_evaluation.py
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.gold.live_evaluation
+              - --env
+              - "${bundle.target}"
       environments:
         - environment_key: default
           spec:

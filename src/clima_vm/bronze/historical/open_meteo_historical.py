@@ -8,8 +8,9 @@ from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from clima_vm.environment import Environment, add_env_argument
+
 ENDPOINT = "https://historical-forecast-api.open-meteo.com/v1/forecast"
-TABLE = "clima_vm.bronze.open_meteo_historical_raw"
 LOCATION_ID = "villa_mercedes_centro"
 LATITUDE = -33.67571
 LONGITUDE = -65.45783
@@ -76,23 +77,25 @@ def fetch_chunk(start: date, end: date) -> dict:
     }
 
 
-def run(spark, start: date, end: date, chunk_days: int = 90):
+def run(spark, start: date, end: date, chunk_days: int = 90, *, env: Environment):
+    env = Environment(env)
+    table = env.table("bronze", "open_meteo_historical_raw")
     spark.sql("SET TIME ZONE 'UTC'")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {TABLE} ({SCHEMA}) USING DELTA").collect()
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} ({SCHEMA}) USING DELTA").collect()
     rows = [fetch_chunk(s, e) for s, e in iter_chunks(start, end, chunk_days)]
     spark.createDataFrame(rows, schema=SCHEMA).createOrReplaceTempView("vm_om_hist_source")
     metrics = spark.sql(f"""
-        MERGE INTO {TABLE} AS t
+        MERGE INTO {table} AS t
         USING vm_om_hist_source AS s
         ON t.chunk_id = s.chunk_id
         WHEN MATCHED AND t.payload_sha256 <> s.payload_sha256 THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
     """).collect()
-    total = spark.table(TABLE).count()
+    total = spark.table(table).count()
     print(
         json.dumps(
             {
-                "table": TABLE,
+                "table": table,
                 "chunks_fetched": len(rows),
                 "start_date": start.isoformat(),
                 "end_date": end.isoformat(),
@@ -105,6 +108,7 @@ def run(spark, start: date, end: date, chunk_days: int = 90):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_env_argument(parser)
     parser.add_argument("--start-date", default="2025-09-01")
     parser.add_argument("--end-date", default="2026-12-12")
     parser.add_argument("--chunk-days", type=int, default=90)
@@ -120,7 +124,13 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        run(session, date.fromisoformat(args.start_date), date.fromisoformat(args.end_date), args.chunk_days)
+        run(
+            session,
+            date.fromisoformat(args.start_date),
+            date.fromisoformat(args.end_date),
+            args.chunk_days,
+            env=args.env,
+        )
     finally:
         if not in_job:
             session.stop()
