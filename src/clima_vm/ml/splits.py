@@ -57,6 +57,48 @@ def purged_temporal_split(
     return train_df, calib_df, val_df, test_df
 
 
+def purged_three_way_split(
+    df: pd.DataFrame,
+    *,
+    time_col: str = "hora_valida_utc",
+    train_frac: float = 0.70,
+    val_frac: float = 0.15,
+    purge_hours: int = 3,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Divide en train (ciclo anual completo para entrenar + calibrar OOF), val (selección) y test (intacto)."""
+    if purge_hours < 0:
+        raise ValueError("purge_hours debe ser >= 0")
+    if train_frac <= 0 or val_frac <= 0 or (train_frac + val_frac) >= 1.0:
+        raise ValueError("Las fracciones deben ser positivas y sumar menos de 1.0")
+
+    ordered = df.sort_values(time_col).reset_index(drop=True)
+    ts = pd.to_datetime(ordered[time_col], utc=True)
+    n = len(ordered)
+    if n < 20:
+        raise ValueError("Se requieren al menos 20 filas para dividir en 3 bloques temporales")
+
+    purge = pd.Timedelta(hours=purge_hours)
+    t_train_end = ts.iloc[int(n * train_frac) - 1]
+    t_val_end = ts.iloc[int(n * (train_frac + val_frac)) - 1]
+
+    train_df = ordered.loc[ts <= t_train_end].reset_index(drop=True)
+    val_df = ordered.loc[(ts > t_train_end + purge) & (ts <= t_val_end)].reset_index(drop=True)
+    test_df = ordered.loc[ts > t_val_end + purge].reset_index(drop=True)
+
+    if any(part.empty for part in (train_df, val_df, test_df)):
+        raise ValueError("Algún bloque temporal quedó vacío tras aplicar la purga")
+    return train_df, val_df, test_df
+
+
+def seasonal_block_groups(ts_series: pd.Series, *, block_days: int = 7) -> np.ndarray:
+    """Agrupa filas en bloques contiguos de `block_days` días para calibración OOF sin partir tormentas ni sesgar por estación."""
+    if block_days < 1:
+        raise ValueError("block_days debe ser >= 1")
+    ts = pd.to_datetime(ts_series, utc=True)
+    origin = ts.min().floor("D")
+    return ((ts - origin) // pd.Timedelta(days=block_days)).to_numpy(dtype=np.int64)
+
+
 def label_strict_onset_3h(
     df: pd.DataFrame,
     *,

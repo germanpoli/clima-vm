@@ -33,11 +33,16 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
+from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from clima_vm.environment import Environment, add_env_argument
-from clima_vm.ml.splits import brier_climatology_ref, purged_temporal_split
+from clima_vm.ml.splits import (
+    brier_climatology_ref,
+    purged_three_way_split,
+    seasonal_block_groups,
+)
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -88,6 +93,16 @@ FEATURE_COLS_ROCA_V3 = [
     "delta_temp_1h",
     "rafaga_kmh",
     "codigo_tiempo_wmo",
+    # Trayectoria futura prevista dentro de la misma emisión (Entrega 12: t+1h..t+3h)
+    "cape_max_next_3h",
+    "cin_abs_min_next_3h",
+    "lifted_index_min_next_3h",
+    "showers_sum_next_3h",
+    "precip_sum_next_3h",
+    "gust_max_next_3h",
+    "pressure_drop_next_3h",
+    "wmo_max_next_3h",
+    "cloud_high_growth_next_3h",
     # Ciclo diario y estacional
     "hora_sin",
     "hora_cos",
@@ -124,6 +139,35 @@ def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
     out["showers_acum_3h"] = out["chaparrones_convectivos_mm"].rolling(3, min_periods=1).sum()
     out["showers_acum_6h"] = out["chaparrones_convectivos_mm"].rolling(6, min_periods=1).sum()
     out["ratio_convectivo"] = out["chaparrones_convectivos_mm"] / (out["precipitacion_mm"].fillna(0.0) + 0.1)
+
+    # Trayectoria futura prevista en (t, t+3h] usando exclusivamente variables del pronóstico Open-Meteo (Entrega 12).
+    out["cape_max_next_3h"] = pd.concat(
+        [out["cape_j_kg"].shift(-1), out["cape_j_kg"].shift(-2), out["cape_j_kg"].shift(-3)], axis=1
+    ).max(axis=1)
+    out["cin_abs_min_next_3h"] = pd.concat(
+        [out["cin_abs"].shift(-1), out["cin_abs"].shift(-2), out["cin_abs"].shift(-3)], axis=1
+    ).min(axis=1)
+    out["lifted_index_min_next_3h"] = pd.concat(
+        [out["lifted_index_c"].shift(-1), out["lifted_index_c"].shift(-2), out["lifted_index_c"].shift(-3)], axis=1
+    ).min(axis=1)
+    out["showers_sum_next_3h"] = (
+        out["chaparrones_convectivos_mm"].shift(-1)
+        + out["chaparrones_convectivos_mm"].shift(-2)
+        + out["chaparrones_convectivos_mm"].shift(-3)
+    )
+    out["precip_sum_next_3h"] = (
+        out["precipitacion_mm"].shift(-1) + out["precipitacion_mm"].shift(-2) + out["precipitacion_mm"].shift(-3)
+    )
+    out["gust_max_next_3h"] = pd.concat(
+        [out["rafaga_kmh"].shift(-1), out["rafaga_kmh"].shift(-2), out["rafaga_kmh"].shift(-3)], axis=1
+    ).max(axis=1)
+    # Positivo indica caída de presión prevista en las próximas 3h.
+    out["pressure_drop_next_3h"] = out["presion_nivel_mar_hpa"] - out["presion_nivel_mar_hpa"].shift(-3)
+    out["wmo_max_next_3h"] = pd.concat(
+        [out["codigo_tiempo_wmo"].shift(-1), out["codigo_tiempo_wmo"].shift(-2), out["codigo_tiempo_wmo"].shift(-3)],
+        axis=1,
+    ).max(axis=1)
+    out["cloud_high_growth_next_3h"] = out["nubosidad_alta_pct"].shift(-3) - out["nubosidad_alta_pct"]
 
     # Piscina fría (cold pool): ráfagas fuertes acompañadas de caída térmica
     out["rafaga_max_3h"] = out["rafaga_kmh"].rolling(4, min_periods=1).max()
@@ -190,13 +234,12 @@ def run(*, env: Environment, target_col: str = TARGET_COL):
     pdf = engineer_features_roca_v3(pdf).dropna(subset=[target_col]).reset_index(drop=True)
     pdf[target_col] = pdf[target_col].astype("int64")
 
-    # Split temporal con purga de 3h: train / calib / val (selección) / test (evaluación final intacta)
-    train_df, calib_df, val_df, test_df = purged_temporal_split(
-        pdf, time_col="hora_valida_utc", train_frac=0.60, calib_frac=0.15, val_frac=0.15, purge_hours=3
+    # Split temporal con purga de 3h: train (ciclo anual completo + calibración OOF por bloques semanales) / val (selección) / test (intacto)
+    train_df, val_df, test_df = purged_three_way_split(
+        pdf, time_col="hora_valida_utc", train_frac=0.70, val_frac=0.15, purge_hours=3
     )
 
     X_train, y_train = train_df[FEATURE_COLS_ROCA_V3], train_df[target_col].to_numpy()
-    X_calib, y_calib = calib_df[FEATURE_COLS_ROCA_V3], calib_df[target_col].to_numpy()
     X_val, y_val = val_df[FEATURE_COLS_ROCA_V3], val_df[target_col].to_numpy()
     X_test, y_test = test_df[FEATURE_COLS_ROCA_V3], test_df[target_col].to_numpy()
 
@@ -204,17 +247,33 @@ def run(*, env: Environment, target_col: str = TARGET_COL):
     brier_ref_val = brier_climatology_ref(y_val, base_rate)
     brier_ref_test = brier_climatology_ref(y_test, base_rate)
 
+    # Bloques contiguos de 7 días para calibración OOF que cubre las 4 estaciones sin partir tormentas.
+    train_groups = seasonal_block_groups(train_df["hora_valida_utc"], block_days=7)
+    oof_cv = list(GroupKFold(n_splits=5).split(X_train, y_train, groups=train_groups))
+
     mlflow.set_registry_uri("databricks-uc")
     mlflow.set_experiment(experiment_path)
 
-    # 1. HGB moderado (como v1 pero con las nuevas variables físicas)
-    hgb_std = HistGradientBoostingClassifier(
+    # 1. HGB moderado (raw + calibrado OOF estacional)
+    hgb_std_base = HistGradientBoostingClassifier(
+        max_iter=250, learning_rate=0.04, max_depth=5, min_samples_leaf=40, l2_regularization=1.0, random_state=42
+    )
+    hgb_std_raw = HistGradientBoostingClassifier(
         max_iter=250, learning_rate=0.04, max_depth=5, min_samples_leaf=40, l2_regularization=1.0, random_state=42
     ).fit(X_train, y_train)
-    hgb_std_cal = CalibratedClassifierCV(FrozenEstimator(hgb_std), method="sigmoid").fit(X_calib, y_calib)
+    hgb_std_cal = CalibratedClassifierCV(hgb_std_base, method="sigmoid", cv=oof_cv).fit(X_train, y_train)
 
-    # 2. HGB regularizado
-    hgb_reg = HistGradientBoostingClassifier(
+    # 2. HGB regularizado (raw + calibrado OOF estacional)
+    hgb_reg_base = HistGradientBoostingClassifier(
+        max_iter=350,
+        learning_rate=0.025,
+        max_depth=4,
+        min_samples_leaf=50,
+        l2_regularization=4.0,
+        max_features=0.75,
+        random_state=42,
+    )
+    hgb_reg_raw = HistGradientBoostingClassifier(
         max_iter=350,
         learning_rate=0.025,
         max_depth=4,
@@ -223,70 +282,73 @@ def run(*, env: Environment, target_col: str = TARGET_COL):
         max_features=0.75,
         random_state=42,
     ).fit(X_train, y_train)
-    hgb_reg_cal = CalibratedClassifierCV(FrozenEstimator(hgb_reg), method="sigmoid").fit(X_calib, y_calib)
+    hgb_reg_cal = CalibratedClassifierCV(hgb_reg_base, method="sigmoid", cv=oof_cv).fit(X_train, y_train)
 
-    # 3. RandomForest + calibración sigmoid
-    rf = Pipeline(
+    # 3. RandomForest + calibración OOF estacional
+    rf_base = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="median")),
             ("clf", RandomForestClassifier(n_estimators=400, max_depth=12, min_samples_leaf=15, n_jobs=-1, random_state=42)),
         ]
-    ).fit(X_train, y_train)
-    rf_cal = CalibratedClassifierCV(FrozenEstimator(rf), method="sigmoid").fit(X_calib, y_calib)
+    )
+    rf_cal = CalibratedClassifierCV(rf_base, method="sigmoid", cv=oof_cv).fit(X_train, y_train)
 
-    # 4. ExtraTrees + calibración sigmoid
-    et = Pipeline(
+    # 4. ExtraTrees + calibración OOF estacional
+    et_base = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="median")),
             ("clf", ExtraTreesClassifier(n_estimators=400, max_depth=12, min_samples_leaf=15, n_jobs=-1, random_state=42)),
         ]
-    ).fit(X_train, y_train)
-    et_cal = CalibratedClassifierCV(FrozenEstimator(et), method="sigmoid").fit(X_calib, y_calib)
+    )
+    et_cal = CalibratedClassifierCV(et_base, method="sigmoid", cv=oof_cv).fit(X_train, y_train)
 
-    # 5. LogisticRegression + calibración sigmoid
-    lr = Pipeline(
+    # 5. LogisticRegression + calibración OOF estacional
+    lr_base = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="median")),
             ("scaler", StandardScaler()),
             ("clf", LogisticRegression(max_iter=1000, C=0.3, class_weight="balanced", random_state=42)),
         ]
-    ).fit(X_train, y_train)
-    lr_cal = CalibratedClassifierCV(FrozenEstimator(lr), method="sigmoid").fit(X_calib, y_calib)
+    )
+    lr_cal = CalibratedClassifierCV(lr_base, method="sigmoid", cv=oof_cv).fit(X_train, y_train)
 
-    # 6. Ensamble calibrado (HGB std + ExtraTrees + RF)
-    ens_raw = VotingClassifier(
+    # 6. Ensamble calibrado OOF (HGB std + ExtraTrees + RF)
+    ens_cal = VotingClassifier(
         estimators=[
-            ("hgb_std", FrozenEstimator(hgb_std)),
-            ("et", FrozenEstimator(et)),
-            ("rf", FrozenEstimator(rf)),
+            ("hgb_std", FrozenEstimator(hgb_std_cal)),
+            ("et", FrozenEstimator(et_cal)),
+            ("rf", FrozenEstimator(rf_cal)),
         ],
         voting="soft",
         weights=[0.50, 0.35, 0.15],
     ).fit(X_train, y_train)
-    ens_cal = CalibratedClassifierCV(FrozenEstimator(ens_raw), method="sigmoid").fit(X_calib, y_calib)
 
     candidates = [
-        ("roca_v31_hgb_std_sigmoid", hgb_std_cal),
-        ("roca_v31_hgb_reg_sigmoid", hgb_reg_cal),
-        ("roca_v31_rf_sigmoid", rf_cal),
-        ("roca_v31_extratrees_sigmoid", et_cal),
-        ("roca_v31_logreg_sigmoid", lr_cal),
-        ("roca_v31_ensemble_hgb_et_rf_sigmoid", ens_cal),
+        ("roca_v32_hgb_std_raw", hgb_std_raw),
+        ("roca_v32_hgb_std_oof_sigmoid", hgb_std_cal),
+        ("roca_v32_hgb_reg_raw", hgb_reg_raw),
+        ("roca_v32_hgb_reg_oof_sigmoid", hgb_reg_cal),
+        ("roca_v32_rf_oof_sigmoid", rf_cal),
+        ("roca_v32_extratrees_oof_sigmoid", et_cal),
+        ("roca_v32_logreg_oof_sigmoid", lr_cal),
+        ("roca_v32_ensemble_oof_sigmoid", ens_cal),
     ]
 
     results = []
     best_name, best_val_brier, best_run_id, best_model = None, float("inf"), None, None
 
-    with mlflow.start_run(run_name="roca_v31_pruned_22features"):
+    with mlflow.start_run(run_name="roca_v32_next3h_seasonal_oof"):
         mlflow.log_params(
             {
                 "model_codename": "Roca",
-                "version_tag": "v3.1_pruned_22features",
+                "version_tag": "v3.2_next3h_seasonal_oof",
                 "n_features": len(FEATURE_COLS_ROCA_V3),
                 "env": env.value,
                 "dataset_table": dataset_table,
                 "target": target_col,
                 "selection_split": "val",
+                "calibration_method": "oof_groupkfold_7d_sigmoid",
+                "future_features_source": "historical_forecast_api_proxy",
                 "purge_hours": 3,
                 "climatology_brier_val": round(brier_ref_val, 6),
                 "climatology_brier_test": round(brier_ref_test, 6),

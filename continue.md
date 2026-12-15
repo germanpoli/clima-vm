@@ -2,6 +2,15 @@
 
 Actualizado el 15 de diciembre de 2026 (Villa Mercedes).
 
+**`live_evaluation.py` desplegado en `prod` y `Roca v3.2` (calibración OOF estacional + trayectoria `next_3h`) validado en `dev`.**
+- **`prod`:** se validó (`--strict`) y desplegó en `prod` el cambio de [live_evaluation.py](src/clima_vm/gold/live_evaluation.py) (11 archivos sincronizados; `@prod` del modelo sigue intacto). La corrida previa de `prod` (`996086022669129`) terminó `TERMINATED / SUCCESS` y creó `clima_vm.gold.predicciones_emitidas`.
+- **`dev` (`Roca v3.2`, Entrega 12 + calibración estacional):** en [splits.py](src/clima_vm/ml/splits.py) y [train_roca_v3.py](src/clima_vm/ml/train_roca_v3.py) se reemplazó la calibración sobre bloque seco por **calibración OOF con `GroupKFold(5)` en bloques semanales** dentro de un ciclo anual completo (`train` 70 % / `val` 15 % / `test` 15 % con purga de 3 h) y se sumaron 9 features futuras previstas en `(t, t+3h]` (`lifted_index_min_next_3h`, `cin_abs_min_next_3h`, `showers_sum_next_3h`, `cape_max_next_3h`, etc., proxy `historical-forecast-api`).
+- **Resultados en `dev` sobre `y_inicio_tormenta_3h` (run `812087502198170`, `clima_vm.gold.dev_roca_tormentas_3h` v2 `@challenger`):**
+  - Ganador elegido en `val`: `roca_v32_hgb_reg_oof_sigmoid` → **Brier `0.0444`** (**BSS `+15.0 %`**, antes `+3.5 %`), **Log Loss `0.1606`** (antes `0.2803`), **ROC-AUC `0.8754`** (antes `0.8346`), **PR-AUC `0.2924`**, **ECE `0.0165`** (antes `0.0597`), **F1@0.30 `0.235`** (Precision `41.2 %`).
+  - El ensamble `roca_v32_ensemble_oof_sigmoid` alcanzó **ROC-AUC `0.8917`** (récord absoluto en inicio puro) y `ExtraTrees` **PR-AUC `0.3311`**.
+  - Feature #1 por importancia en validación: **`lifted_index_min_next_3h`**.
+- **Tests locales:** **48/48 tests en verde** y Ruff limpio.
+
 **Entregas 04, 05 y 06 implementadas y probadas localmente (pendiente despliegue en `dev`/`prod`).**
 - **Grilla horaria continua + target de inicio estricto ([historical_storm_dataset.py](src/clima_vm/silver/historical_storm_dataset.py)):**
   - Deduplicación de Open-Meteo particionada por `(location_id, hora_valida_utc)` para soportar múltiples ubicaciones.

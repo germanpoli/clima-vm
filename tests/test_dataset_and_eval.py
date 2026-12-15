@@ -9,7 +9,13 @@ import pytest
 
 from clima_vm.environment import Environment
 from clima_vm.gold import live_evaluation
-from clima_vm.ml.splits import brier_climatology_ref, label_strict_onset_3h, purged_temporal_split
+from clima_vm.ml.splits import (
+    brier_climatology_ref,
+    label_strict_onset_3h,
+    purged_temporal_split,
+    purged_three_way_split,
+    seasonal_block_groups,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,6 +62,20 @@ def test_purged_temporal_split_has_strict_3h_gaps_between_blocks():
     assert test["hora_valida_utc"].min() - val["hora_valida_utc"].max() > pd.Timedelta(hours=3)
 
 
+def test_purged_three_way_split_and_seasonal_blocks():
+    idx = pd.date_range("2026-01-01 00:00:00", periods=500, freq="1h", tz="UTC")
+    df = pd.DataFrame({"hora_valida_utc": idx, "y": np.arange(500) % 2})
+    train, val, test = purged_three_way_split(df, purge_hours=3)
+    assert val["hora_valida_utc"].min() - train["hora_valida_utc"].max() > pd.Timedelta(hours=3)
+    assert test["hora_valida_utc"].min() - val["hora_valida_utc"].max() > pd.Timedelta(hours=3)
+
+    groups = seasonal_block_groups(train["hora_valida_utc"], block_days=7)
+    assert len(groups) == len(train)
+    # 350 horas son ~14.5 días -> al menos 2 bloques distintos, contiguos y monótonos.
+    assert len(np.unique(groups)) >= 2
+    assert np.all(np.diff(groups) >= 0)
+
+
 def test_brier_climatology_ref_is_per_split():
     y_val = np.array([0, 0, 1, 0])
     y_test = np.array([1, 1, 1, 0])
@@ -90,10 +110,16 @@ def test_live_evaluation_and_ml_scripts_follow_entrega_04_06_contracts():
     assert "t.modelo_version = s.modelo_version" in live_src
     assert "y_real_obs_tormenta" in live_src
 
-    for script in ("train_storm_baseline.py", "train_roca_v3.py"):
-        src = (ROOT / "src" / "clima_vm" / "ml" / script).read_text(encoding="utf-8")
-        assert "purged_temporal_split(" in src
-        assert "brier_climatology_ref(y_val, base_rate)" in src
-        assert "brier_climatology_ref(y_test, base_rate)" in src
-        assert 'if test_metrics["brier_score"] <' not in src
-        assert 'if test_m["brier_score"] <' not in src
+    baseline_src = (ROOT / "src" / "clima_vm" / "ml" / "train_storm_baseline.py").read_text(encoding="utf-8")
+    assert "purged_temporal_split(" in baseline_src
+    assert "brier_climatology_ref(y_val, base_rate)" in baseline_src
+    assert "brier_climatology_ref(y_test, base_rate)" in baseline_src
+    assert 'if test_metrics["brier_score"] <' not in baseline_src
+
+    roca_src = (ROOT / "src" / "clima_vm" / "ml" / "train_roca_v3.py").read_text(encoding="utf-8")
+    assert "purged_three_way_split(" in roca_src
+    assert "seasonal_block_groups(" in roca_src
+    assert "cape_max_next_3h" in roca_src
+    assert "brier_climatology_ref(y_val, base_rate)" in roca_src
+    assert "brier_climatology_ref(y_test, base_rate)" in roca_src
+    assert 'if test_m["brier_score"] <' not in roca_src
