@@ -1,4 +1,4 @@
-"""Evalúa en vivo el pronóstico Gold y la probabilidad ML frente a observaciones reales y ACP del SMN."""
+"""Evalúa en vivo las predicciones congeladas (predicciones_emitidas) frente a observaciones SMN y ACP."""
 
 import argparse
 import json
@@ -8,13 +8,28 @@ from pyspark.sql import functions as F
 
 from clima_vm.environment import Environment, add_env_argument
 
+NEW_EVAL_COLUMNS = (
+    ("run_id", "STRING"),
+    ("modelo_version", "BIGINT"),
+    ("emitida_at_utc", "TIMESTAMP"),
+    ("anticipacion_horas", "DOUBLE"),
+    ("y_real_obs_tormenta", "INT"),
+    ("brier_obs_ml", "DOUBLE"),
+)
+
 
 def build_live_evaluation(spark, *, env: Environment):
     env = Environment(env)
-    gold_forecast = env.table("gold", "pronostico_vigente_horario")
+    gold_emitted = env.table("gold", "predicciones_emitidas")
     silver_smn_obs = env.table("silver", "smn_observaciones")
     silver_smn_acp = env.table("silver", "smn_acp")
-    fc = spark.table(gold_forecast).where(F.col("location_id") == "villa_mercedes_centro")
+    if not spark.catalog.tableExists(gold_emitted):
+        return None
+
+    # Evaluar únicamente emisiones congeladas previas a la hora observada (sin contaminación por reescrituras).
+    fc = spark.table(gold_emitted).where(
+        (F.col("location_id") == "villa_mercedes_centro") & (F.col("emitida_at_utc") < F.col("hora_valida_utc"))
+    )
     obs = spark.table(silver_smn_obs).select(
         F.date_trunc("hour", "hora_observacion_utc").alias("hora_valida_utc"),
         F.col("wigos_id").alias("obs_wigos_id"),
@@ -41,10 +56,10 @@ def build_live_evaluation(spark, *, env: Environment):
         )
     )
 
-    # Cruce exacto por hora entre pronóstico Gold y observación real SMN
+    # Cruce exacto por hora entre emisión congelada y observación real SMN.
     joined = fc.join(obs, on="hora_valida_utc", how="inner")
 
-    # Cruce temporal con ACP oficial vigente para Villa Mercedes (emitido hasta 3h antes de la hora observada)
+    # Cruce temporal con ACP oficial vigente para Villa Mercedes (métrica separada de la observación puntual).
     with_acp = (
         joined.join(
             acp_vm,
@@ -53,11 +68,14 @@ def build_live_evaluation(spark, *, env: Environment):
             how="left",
         )
         .groupBy(
+            "run_id",
             "location_id",
             "hora_valida_utc",
             "hora_valida_local",
             "zona_horaria",
+            "modelo_version",
             "modelo_tormenta_version",
+            "emitida_at_utc",
             "temperatura_c",
             "humedad_relativa_pct",
             "cape_j_kg",
@@ -85,15 +103,28 @@ def build_live_evaluation(spark, *, env: Environment):
         )
     )
 
-    y_real = (F.coalesce("obs_indica_tormenta", F.lit(False)) | F.col("tuvo_acp_villa_mercedes")).cast("int")
+    y_obs = F.col("obs_indica_tormenta").cast("int")
+    y_real_combinada = (F.coalesce("obs_indica_tormenta", F.lit(False)) | F.col("tuvo_acp_villa_mercedes")).cast("int")
 
     return (
-        with_acp.withColumn("y_real_tormenta_o_acp", y_real)
+        with_acp.withColumn(
+            "anticipacion_horas",
+            F.round((F.unix_timestamp("hora_valida_utc") - F.unix_timestamp("emitida_at_utc")) / F.lit(3600.0), 2),
+        )
+        .withColumn("y_real_obs_tormenta", y_obs)
+        .withColumn("y_real_tormenta_o_acp", y_real_combinada)
         .withColumn("error_temp_c", F.round(F.col("temperatura_c") - F.col("obs_temperatura_c"), 2))
         .withColumn("abs_error_temp_c", F.round(F.abs(F.col("temperatura_c") - F.col("obs_temperatura_c")), 2))
         .withColumn(
             "error_humedad_pct",
             F.round(F.col("humedad_relativa_pct") - F.col("obs_humedad_relativa_pct"), 1),
+        )
+        .withColumn(
+            "brier_obs_ml",
+            F.when(
+                F.col("prob_tormenta_3h_ml").isNotNull() & F.col("y_real_obs_tormenta").isNotNull(),
+                F.round(F.pow(F.col("prob_tormenta_3h_ml") - F.col("y_real_obs_tormenta"), 2), 4),
+            ),
         )
         .withColumn(
             "brier_hora_ml",
@@ -111,16 +142,25 @@ def run(spark, *, env: Environment):
     gold_eval = env.table("gold", "evaluacion_tormentas_vivo")
     spark.sql("SET TIME ZONE 'UTC'")
     eval_df = build_live_evaluation(spark, env=env)
-    if eval_df.isEmpty():
+    if eval_df is None or eval_df.isEmpty():
         print(json.dumps({"tabla": gold_eval, "filas_cruzadas": 0}))
         return
 
-    eval_df.createOrReplaceTempView("vm_gold_eval_source")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {gold_eval} USING DELTA AS SELECT * FROM vm_gold_eval_source WHERE FALSE")
+    source_view = f"vm_gold_eval_source_{env.value}"
+    eval_df.createOrReplaceTempView(source_view)
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {gold_eval} USING DELTA AS SELECT * FROM {source_view} WHERE FALSE")
+    existing_cols = {c.name for c in spark.table(gold_eval).schema.fields}
+    for col_name, col_type in NEW_EVAL_COLUMNS:
+        if col_name not in existing_cols:
+            spark.sql(f"ALTER TABLE {gold_eval} ADD COLUMNS ({col_name} {col_type})").collect()
+
     metrics = spark.sql(f"""
         MERGE INTO {gold_eval} AS t
-        USING vm_gold_eval_source AS s
-        ON t.location_id = s.location_id AND t.hora_valida_utc = s.hora_valida_utc
+        USING {source_view} AS s
+        ON t.run_id = s.run_id
+           AND t.location_id = s.location_id
+           AND t.hora_valida_utc = s.hora_valida_utc
+           AND t.modelo_version = s.modelo_version
         WHEN MATCHED THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
     """).collect()
@@ -128,10 +168,11 @@ def run(spark, *, env: Environment):
     summary = (
         spark.table(gold_eval)
         .agg(
-            F.count("*").alias("horas_evaluadas"),
+            F.count("*").alias("emisiones_evaluadas"),
             F.round(F.avg("abs_error_temp_c"), 2).alias("mae_temp_c"),
+            F.round(F.avg("brier_obs_ml"), 4).alias("brier_promedio_obs"),
             F.round(F.avg("brier_hora_ml"), 4).alias("brier_promedio_vivo"),
-            F.sum("y_real_tormenta_o_acp").alias("horas_con_tormenta_o_acp"),
+            F.sum("y_real_obs_tormenta").alias("emisiones_con_tormenta_obs"),
         )
         .first()
         .asDict()

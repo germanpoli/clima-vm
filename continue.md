@@ -2,6 +2,17 @@
 
 Actualizado el 15 de diciembre de 2026 (Villa Mercedes).
 
+**Entregas 04, 05 y 06 implementadas y probadas localmente (pendiente despliegue en `dev`/`prod`).**
+- **Grilla horaria continua + target de inicio estricto ([historical_storm_dataset.py](src/clima_vm/silver/historical_storm_dataset.py)):**
+  - Deduplicación de Open-Meteo particionada por `(location_id, hora_valida_utc)` para soportar múltiples ubicaciones.
+  - Grilla horaria UTC continua por `location_id` (`sequence(..., INTERVAL 1 HOUR)`) antes de calcular `lag(1)`/`lag(3)` y ventanas (`precip_acum_3h` corregido a 3 tramos horarios con `rangeBetween(-2 * 3600, 0)`), anexando METAR con `LEFT JOIN` para que un hueco de METAR no deforme los lags.
+  - Nuevo target **`y_inicio_tormenta_3h`** con ventana estrictamente futura `(t, t+3h]` (`rangeBetween(1, 3 * 3600)`) y columna `motivo_elegibilidad_inicio_3h` (`elegible`, `tormenta_ya_activa`, `sin_obs_inicial`, `cobertura_futura_incompleta`), conservando los targets legacy para comparación.
+- **Evaluación en vivo sobre emisiones congeladas ([live_evaluation.py](src/clima_vm/gold/live_evaluation.py)):**
+  - Ahora lee de `gold.predicciones_emitidas` (con `emitida_at_utc < hora_valida_utc`) en vez de `pronostico_vigente_horario`, calcula `anticipacion_horas`, separa observación pura (`y_real_obs_tormenta` / `brier_obs_ml`) del aviso ACP y hace `MERGE` por `(run_id, location_id, hora_valida_utc, modelo_version)`.
+- **Protocolo ML sin fuga al test ([splits.py](src/clima_vm/ml/splits.py), [train_storm_baseline.py](src/clima_vm/ml/train_storm_baseline.py), [train_roca_v3.py](src/clima_vm/ml/train_roca_v3.py)):**
+  - Split temporal en 4 bloques (`train` 60 % / `calib` 15 % / `val` 15 % / `test` 10 %) con **purga de 3 h** entre bloques. Calibración sobre `calib`, selección del ganador estrictamente sobre `val` (nunca `test`), referencia climatológica calculada por split (`brier_climatology_ref`), y reindexado horario continuo en `engineer_features_roca_v3`.
+- **Verificación local:** [test_dataset_and_eval.py](tests/test_dataset_and_eval.py) agregado; **47/47 tests en verde** y Ruff limpio.
+
 **Producción desplegada (Entregas 01 + 03) y Entrega 02 (Web local confiable) implementada.**
 - Se commitearon Entregas 01 y 03 en `22fed61` y se validó/desplegó el bundle en **`prod`** (`databricks bundle validate --strict -t prod` + `deploy -t prod`, 6 jobs actualizados). Se verificó que `[prod] Clima VM · Open-Meteo` (`305474751639667`) y `[prod] Clima VM · SMN` (`400711975964411`) quedaron `UNPAUSED`, mientras ambos schedules de `dev` siguen `PAUSED`. Se disparó la corrida de verificación en `prod` (`996086022669129`) para inicializar `clima_vm.gold.predicciones_emitidas`.
 - **Entrega 02 (web local):** se actualizaron [serve_weather.py](scripts/serve_weather.py), [app.js](web/app.js) y [style.css](web/style.css), cubiertos por [test_serve_weather.py](tests/test_serve_weather.py) (`42 passed`, Ruff en verde):

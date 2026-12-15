@@ -31,11 +31,12 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from clima_vm.environment import Environment, add_env_argument
+from clima_vm.ml.splits import brier_climatology_ref, purged_temporal_split
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
 EXPERIMENT_PATH = "/Users/yosoyelpoli@gmail.com/clima_vm/tormenta_prob_3h_baseline"
-TARGET_COL = "y_tormenta_prox_3h"
+TARGET_COL = "y_inicio_tormenta_3h"
 
 BASE_FEATURES = [
     "temperatura_c",
@@ -100,7 +101,7 @@ def evaluate_probs(y_true: np.ndarray, y_prob: np.ndarray, brier_ref: float) -> 
     }
 
 
-def run(*, env: Environment):
+def run(*, env: Environment, target_col: str = TARGET_COL):
     env = Environment(env)
     dataset_table = env.table("gold", "dataset_tormentas_horario")
     model_name = env.model("tormenta_prob_3h")
@@ -108,37 +109,36 @@ def run(*, env: Environment):
     spark = SparkSession.builder.getOrCreate()
     pdf = (
         spark.table(dataset_table)
-        .select("hora_valida_utc", "hora_valida_local", "hora_del_dia", "mes", *BASE_FEATURES, TARGET_COL)
+        .select("hora_valida_utc", "hora_valida_local", "hora_del_dia", "mes", *BASE_FEATURES, target_col)
         .orderBy("hora_valida_utc")
         .toPandas()
     )
     pdf = add_cyclical_features(pdf)
-    pdf = pdf.dropna(subset=[TARGET_COL]).reset_index(drop=True)
+    pdf = pdf.dropna(subset=[target_col]).reset_index(drop=True)
     for col in FEATURE_COLS:
         pdf[col] = pdf[col].astype("float64")
-    pdf[TARGET_COL] = pdf[TARGET_COL].astype("int64")
+    pdf[target_col] = pdf[target_col].astype("int64")
 
     n = len(pdf)
-    i_train = int(n * 0.70)
-    i_val = int(n * 0.85)
+    train_df, calib_df, val_df, test_df = purged_temporal_split(
+        pdf, time_col="hora_valida_utc", train_frac=0.60, calib_frac=0.15, val_frac=0.15, purge_hours=3
+    )
 
-    train_df = pdf.iloc[:i_train]
-    val_df = pdf.iloc[i_train:i_val]
-    test_df = pdf.iloc[i_val:]
-
-    X_train, y_train = train_df[FEATURE_COLS], train_df[TARGET_COL].to_numpy()
-    X_val, y_val = val_df[FEATURE_COLS], val_df[TARGET_COL].to_numpy()
-    X_test, y_test = test_df[FEATURE_COLS], test_df[TARGET_COL].to_numpy()
+    X_train, y_train = train_df[FEATURE_COLS], train_df[target_col].to_numpy()
+    X_calib, y_calib = calib_df[FEATURE_COLS], calib_df[target_col].to_numpy()
+    X_val, y_val = val_df[FEATURE_COLS], val_df[target_col].to_numpy()
+    X_test, y_test = test_df[FEATURE_COLS], test_df[target_col].to_numpy()
 
     base_rate = float(y_train.mean())
-    brier_ref = float(brier_score_loss(y_test, np.full_like(y_test, base_rate, dtype=float)))
+    brier_ref_val = brier_climatology_ref(y_val, base_rate)
+    brier_ref_test = brier_climatology_ref(y_test, base_rate)
 
     mlflow.set_registry_uri("databricks-uc")
     mlflow.set_experiment(experiment_path)
 
     candidates = {}
 
-    # 1. Logistic Regression + sigmoid calibration
+    # 1. Logistic Regression + sigmoid calibration on calib
     lr = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="median")),
@@ -148,7 +148,7 @@ def run(*, env: Environment):
     )
     lr.fit(X_train, y_train)
     lr_cal = CalibratedClassifierCV(FrozenEstimator(lr), method="sigmoid")
-    lr_cal.fit(X_val, y_val)
+    lr_cal.fit(X_calib, y_calib)
     candidates["logreg_sigmoid"] = lr_cal
 
     # 2. HistGradientBoosting (raw)
@@ -163,17 +163,17 @@ def run(*, env: Environment):
     hgb.fit(X_train, y_train)
     candidates["hist_gbdt_raw"] = hgb
 
-    # 3. HistGradientBoosting + sigmoid calibration on val
+    # 3. HistGradientBoosting + sigmoid calibration on calib
     hgb_sig = CalibratedClassifierCV(FrozenEstimator(hgb), method="sigmoid")
-    hgb_sig.fit(X_val, y_val)
+    hgb_sig.fit(X_calib, y_calib)
     candidates["hist_gbdt_sigmoid"] = hgb_sig
 
-    # 4. HistGradientBoosting + isotonic calibration on val
+    # 4. HistGradientBoosting + isotonic calibration on calib
     hgb_iso = CalibratedClassifierCV(FrozenEstimator(hgb), method="isotonic")
-    hgb_iso.fit(X_val, y_val)
+    hgb_iso.fit(X_calib, y_calib)
     candidates["hist_gbdt_isotonic"] = hgb_iso
 
-    # 5. RandomForest + sigmoid calibration on val
+    # 5. RandomForest + sigmoid calibration on calib
     rf = Pipeline(
         [
             ("imputer", SimpleImputer(strategy="median")),
@@ -191,12 +191,12 @@ def run(*, env: Environment):
     )
     rf.fit(X_train, y_train)
     rf_sig = CalibratedClassifierCV(FrozenEstimator(rf), method="sigmoid")
-    rf_sig.fit(X_val, y_val)
+    rf_sig.fit(X_calib, y_calib)
     candidates["rf_sigmoid"] = rf_sig
 
     results = []
     best_name = None
-    best_brier = float("inf")
+    best_val_brier = float("inf")
     best_run_id = None
 
     with mlflow.start_run(run_name="storm_prob_3h_benchmark"):
@@ -204,27 +204,33 @@ def run(*, env: Environment):
             {
                 "env": env.value,
                 "dataset_table": dataset_table,
-                "target": TARGET_COL,
+                "target": target_col,
+                "selection_split": "val",
+                "purge_hours": 3,
                 "n_total": n,
                 "n_train": len(train_df),
+                "n_calib": len(calib_df),
                 "n_val": len(val_df),
                 "n_test": len(test_df),
                 "train_range": f"{train_df['hora_valida_local'].iloc[0]} -> {train_df['hora_valida_local'].iloc[-1]}",
+                "calib_range": f"{calib_df['hora_valida_local'].iloc[0]} -> {calib_df['hora_valida_local'].iloc[-1]}",
                 "val_range": f"{val_df['hora_valida_local'].iloc[0]} -> {val_df['hora_valida_local'].iloc[-1]}",
                 "test_range": f"{test_df['hora_valida_local'].iloc[0]} -> {test_df['hora_valida_local'].iloc[-1]}",
                 "train_pos_rate": round(base_rate, 4),
+                "val_pos_rate": round(float(y_val.mean()), 4),
                 "test_pos_rate": round(float(y_test.mean()), 4),
-                "climatology_brier_test": round(brier_ref, 6),
+                "climatology_brier_val": round(brier_ref_val, 6),
+                "climatology_brier_test": round(brier_ref_test, 6),
             }
         )
 
-        input_example = X_test.head(5)
+        input_example = X_val.head(5)
         for name, model in candidates.items():
             with mlflow.start_run(run_name=name, nested=True) as child_run:
                 probs_val = model.predict_proba(X_val)[:, 1]
                 probs_test = model.predict_proba(X_test)[:, 1]
-                val_metrics = evaluate_probs(y_val, probs_val, brier_ref)
-                test_metrics = evaluate_probs(y_test, probs_test, brier_ref)
+                val_metrics = evaluate_probs(y_val, probs_val, brier_ref_val)
+                test_metrics = evaluate_probs(y_test, probs_test, brier_ref_test)
 
                 mlflow.log_param("model_family", name)
                 mlflow.log_metrics({f"val_{k}": v for k, v in val_metrics.items()})
@@ -238,14 +244,22 @@ def run(*, env: Environment):
                     input_example=input_example,
                 )
 
-                results.append({"model": name, "run_id": child_run.info.run_id, **test_metrics})
-                if test_metrics["brier_score"] < best_brier:
-                    best_brier = test_metrics["brier_score"]
+                results.append(
+                    {
+                        "model": name,
+                        "run_id": child_run.info.run_id,
+                        "val_brier_score": val_metrics["brier_score"],
+                        **test_metrics,
+                    }
+                )
+                # Selección estrictamente sobre validación (nunca sobre test).
+                if val_metrics["brier_score"] < best_val_brier:
+                    best_val_brier = val_metrics["brier_score"]
                     best_name = name
                     best_run_id = child_run.info.run_id
 
         mlflow.log_param("best_model", best_name)
-        mlflow.log_metric("best_test_brier_score", best_brier)
+        mlflow.log_metric("best_val_brier_score", best_val_brier)
 
     # Registrar el mejor modelo en Unity Catalog con alias @challenger
     reg = mlflow.register_model(f"runs:/{best_run_id}/model", model_name)
@@ -262,14 +276,17 @@ def run(*, env: Environment):
                 "registered_model": model_name,
                 "version": reg.version,
                 "alias": "challenger",
+                "target": target_col,
                 "best_model": best_name,
-                "climatology_brier_test": brier_ref,
+                "climatology_brier_val": brier_ref_val,
+                "climatology_brier_test": brier_ref_test,
                 "splits": {
                     "train": [len(train_df), int(y_train.sum())],
+                    "calib": [len(calib_df), int(y_calib.sum())],
                     "val": [len(val_df), int(y_val.sum())],
                     "test": [len(test_df), int(y_test.sum())],
                 },
-                "results": sorted(results, key=lambda r: r["brier_score"]),
+                "results": sorted(results, key=lambda r: r["val_brier_score"]),
             },
             indent=2,
         )
@@ -279,5 +296,6 @@ def run(*, env: Environment):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     add_env_argument(parser)
+    parser.add_argument("--target", default=TARGET_COL, choices=["y_inicio_tormenta_3h", "y_tormenta_prox_3h"])
     args = parser.parse_args()
-    run(env=args.env)
+    run(env=args.env, target_col=args.target)

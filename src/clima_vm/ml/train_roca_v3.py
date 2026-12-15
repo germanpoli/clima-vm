@@ -37,11 +37,12 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from clima_vm.environment import Environment, add_env_argument
+from clima_vm.ml.splits import brier_climatology_ref, purged_temporal_split
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
 EXPERIMENT_PATH = "/Users/yosoyelpoli@gmail.com/clima_vm/roca_tormentas_3h"
-TARGET_COL = "y_tormenta_prox_3h"
+TARGET_COL = "y_inicio_tormenta_3h"
 
 RAW_COLS = [
     "temperatura_c",
@@ -96,7 +97,11 @@ FEATURE_COLS_ROCA_V3 = [
 
 
 def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.sort_values("hora_valida_utc").reset_index(drop=True).copy()
+    # Reindexar sobre grilla horaria continua para que shift/rolling respeten tiempo exacto.
+    work = df.sort_values("hora_valida_utc").copy()
+    work["hora_valida_utc"] = pd.to_datetime(work["hora_valida_utc"], utc=True)
+    full_idx = pd.date_range(work["hora_valida_utc"].min(), work["hora_valida_utc"].max(), freq="1h", tz="UTC")
+    out = pd.DataFrame({"hora_valida_utc": full_idx}).merge(work, on="hora_valida_utc", how="left")
 
     out["delta_temp_1h"] = out["temperatura_c"] - out["temperatura_c"].shift(1)
     out["delta_temp_3h"] = out["temperatura_c"] - out["temperatura_c"].shift(3)
@@ -106,7 +111,7 @@ def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
     out["delta_punto_rocio_3h"] = out["punto_rocio_c"] - out["punto_rocio_c"].shift(3)
     out["depresion_punto_rocio_c"] = out["temperatura_c"] - out["punto_rocio_c"]
 
-    # CAPE + Lifted Index + CIN + Showers
+    # CAPE + Lifted Index + CIN + Showers (acumulados sobre 3 y 6 tramos horarios exactos)
     out["cape_max_3h"] = out["cape_j_kg"].rolling(4, min_periods=1).max()
     out["cape_max_6h"] = out["cape_j_kg"].rolling(7, min_periods=1).max()
     out["delta_cape_3h"] = out["cape_j_kg"] - out["cape_j_kg"].shift(3)
@@ -116,8 +121,8 @@ def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
     out["cin_abs"] = out["cin_j_kg"].abs()
     # CAPE desbloqueado: sube cuando hay mucho CAPE y poca inhibición (tapa CIN rota)
     out["cape_libre"] = out["cape_j_kg"] / (out["cin_abs"].fillna(0.0) + 10.0)
-    out["showers_acum_3h"] = out["chaparrones_convectivos_mm"].rolling(4, min_periods=1).sum()
-    out["showers_acum_6h"] = out["chaparrones_convectivos_mm"].rolling(7, min_periods=1).sum()
+    out["showers_acum_3h"] = out["chaparrones_convectivos_mm"].rolling(3, min_periods=1).sum()
+    out["showers_acum_6h"] = out["chaparrones_convectivos_mm"].rolling(6, min_periods=1).sum()
     out["ratio_convectivo"] = out["chaparrones_convectivos_mm"] / (out["precipitacion_mm"].fillna(0.0) + 0.1)
 
     # Piscina fría (cold pool): ráfagas fuertes acompañadas de caída térmica
@@ -170,7 +175,7 @@ def evaluate_probs(y_true: np.ndarray, y_prob: np.ndarray, brier_ref: float) -> 
     }
 
 
-def run(*, env: Environment):
+def run(*, env: Environment, target_col: str = TARGET_COL):
     env = Environment(env)
     dataset_table = env.table("gold", "dataset_tormentas_horario")
     model_name = env.model("roca_tormentas_3h")
@@ -178,25 +183,26 @@ def run(*, env: Environment):
     spark = SparkSession.builder.getOrCreate()
     pdf = (
         spark.table(dataset_table)
-        .select("hora_valida_utc", "hora_valida_local", "hora_del_dia", "mes", *RAW_COLS, TARGET_COL)
+        .select("hora_valida_utc", "hora_valida_local", "hora_del_dia", "mes", *RAW_COLS, target_col)
         .orderBy("hora_valida_utc")
         .toPandas()
     )
-    pdf = engineer_features_roca_v3(pdf).dropna(subset=[TARGET_COL]).reset_index(drop=True)
-    pdf[TARGET_COL] = pdf[TARGET_COL].astype("int64")
+    pdf = engineer_features_roca_v3(pdf).dropna(subset=[target_col]).reset_index(drop=True)
+    pdf[target_col] = pdf[target_col].astype("int64")
 
-    # Mismo split temporal exacto 70/15/15 que v1 y v2 para comparación 100% justa
-    n = len(pdf)
-    i_train = int(n * 0.70)
-    i_val = int(n * 0.85)
-    train_df, val_df, test_df = pdf.iloc[:i_train], pdf.iloc[i_train:i_val], pdf.iloc[i_val:]
+    # Split temporal con purga de 3h: train / calib / val (selección) / test (evaluación final intacta)
+    train_df, calib_df, val_df, test_df = purged_temporal_split(
+        pdf, time_col="hora_valida_utc", train_frac=0.60, calib_frac=0.15, val_frac=0.15, purge_hours=3
+    )
 
-    X_train, y_train = train_df[FEATURE_COLS_ROCA_V3], train_df[TARGET_COL].to_numpy()
-    X_val, y_val = val_df[FEATURE_COLS_ROCA_V3], val_df[TARGET_COL].to_numpy()
-    X_test, y_test = test_df[FEATURE_COLS_ROCA_V3], test_df[TARGET_COL].to_numpy()
+    X_train, y_train = train_df[FEATURE_COLS_ROCA_V3], train_df[target_col].to_numpy()
+    X_calib, y_calib = calib_df[FEATURE_COLS_ROCA_V3], calib_df[target_col].to_numpy()
+    X_val, y_val = val_df[FEATURE_COLS_ROCA_V3], val_df[target_col].to_numpy()
+    X_test, y_test = test_df[FEATURE_COLS_ROCA_V3], test_df[target_col].to_numpy()
 
     base_rate = float(y_train.mean())
-    brier_ref = float(brier_score_loss(y_test, np.full_like(y_test, base_rate, dtype=float)))
+    brier_ref_val = brier_climatology_ref(y_val, base_rate)
+    brier_ref_test = brier_climatology_ref(y_test, base_rate)
 
     mlflow.set_registry_uri("databricks-uc")
     mlflow.set_experiment(experiment_path)
@@ -205,7 +211,7 @@ def run(*, env: Environment):
     hgb_std = HistGradientBoostingClassifier(
         max_iter=250, learning_rate=0.04, max_depth=5, min_samples_leaf=40, l2_regularization=1.0, random_state=42
     ).fit(X_train, y_train)
-    hgb_std_cal = CalibratedClassifierCV(FrozenEstimator(hgb_std), method="sigmoid").fit(X_val, y_val)
+    hgb_std_cal = CalibratedClassifierCV(FrozenEstimator(hgb_std), method="sigmoid").fit(X_calib, y_calib)
 
     # 2. HGB regularizado
     hgb_reg = HistGradientBoostingClassifier(
@@ -217,7 +223,7 @@ def run(*, env: Environment):
         max_features=0.75,
         random_state=42,
     ).fit(X_train, y_train)
-    hgb_reg_cal = CalibratedClassifierCV(FrozenEstimator(hgb_reg), method="sigmoid").fit(X_val, y_val)
+    hgb_reg_cal = CalibratedClassifierCV(FrozenEstimator(hgb_reg), method="sigmoid").fit(X_calib, y_calib)
 
     # 3. RandomForest + calibración sigmoid
     rf = Pipeline(
@@ -226,7 +232,7 @@ def run(*, env: Environment):
             ("clf", RandomForestClassifier(n_estimators=400, max_depth=12, min_samples_leaf=15, n_jobs=-1, random_state=42)),
         ]
     ).fit(X_train, y_train)
-    rf_cal = CalibratedClassifierCV(FrozenEstimator(rf), method="sigmoid").fit(X_val, y_val)
+    rf_cal = CalibratedClassifierCV(FrozenEstimator(rf), method="sigmoid").fit(X_calib, y_calib)
 
     # 4. ExtraTrees + calibración sigmoid
     et = Pipeline(
@@ -235,7 +241,7 @@ def run(*, env: Environment):
             ("clf", ExtraTreesClassifier(n_estimators=400, max_depth=12, min_samples_leaf=15, n_jobs=-1, random_state=42)),
         ]
     ).fit(X_train, y_train)
-    et_cal = CalibratedClassifierCV(FrozenEstimator(et), method="sigmoid").fit(X_val, y_val)
+    et_cal = CalibratedClassifierCV(FrozenEstimator(et), method="sigmoid").fit(X_calib, y_calib)
 
     # 5. LogisticRegression + calibración sigmoid
     lr = Pipeline(
@@ -245,9 +251,9 @@ def run(*, env: Environment):
             ("clf", LogisticRegression(max_iter=1000, C=0.3, class_weight="balanced", random_state=42)),
         ]
     ).fit(X_train, y_train)
-    lr_cal = CalibratedClassifierCV(FrozenEstimator(lr), method="sigmoid").fit(X_val, y_val)
+    lr_cal = CalibratedClassifierCV(FrozenEstimator(lr), method="sigmoid").fit(X_calib, y_calib)
 
-    # 6. Ensamble calibrado (HGB std + ExtraTrees — combina calibración de HGB con ROC-AUC 0.88 de ET)
+    # 6. Ensamble calibrado (HGB std + ExtraTrees + RF)
     ens_raw = VotingClassifier(
         estimators=[
             ("hgb_std", FrozenEstimator(hgb_std)),
@@ -257,7 +263,7 @@ def run(*, env: Environment):
         voting="soft",
         weights=[0.50, 0.35, 0.15],
     ).fit(X_train, y_train)
-    ens_cal = CalibratedClassifierCV(FrozenEstimator(ens_raw), method="sigmoid").fit(X_val, y_val)
+    ens_cal = CalibratedClassifierCV(FrozenEstimator(ens_raw), method="sigmoid").fit(X_calib, y_calib)
 
     candidates = [
         ("roca_v31_hgb_std_sigmoid", hgb_std_cal),
@@ -269,7 +275,7 @@ def run(*, env: Environment):
     ]
 
     results = []
-    best_name, best_brier, best_run_id, best_model = None, float("inf"), None, None
+    best_name, best_val_brier, best_run_id, best_model = None, float("inf"), None, None
 
     with mlflow.start_run(run_name="roca_v31_pruned_22features"):
         mlflow.log_params(
@@ -279,18 +285,21 @@ def run(*, env: Environment):
                 "n_features": len(FEATURE_COLS_ROCA_V3),
                 "env": env.value,
                 "dataset_table": dataset_table,
-                "target": TARGET_COL,
-                "climatology_brier_test": round(brier_ref, 6),
+                "target": target_col,
+                "selection_split": "val",
+                "purge_hours": 3,
+                "climatology_brier_val": round(brier_ref_val, 6),
+                "climatology_brier_test": round(brier_ref_test, 6),
             }
         )
-        input_example = X_test.head(5)
+        input_example = X_val.head(5)
 
         for name, model in candidates:
             with mlflow.start_run(run_name=name, nested=True) as child_run:
                 probs_val = model.predict_proba(X_val)[:, 1]
                 probs_test = model.predict_proba(X_test)[:, 1]
-                val_m = evaluate_probs(y_val, probs_val, brier_ref)
-                test_m = evaluate_probs(y_test, probs_test, brier_ref)
+                val_m = evaluate_probs(y_val, probs_val, brier_ref_val)
+                test_m = evaluate_probs(y_test, probs_test, brier_ref_test)
 
                 mlflow.log_param("model_family", name)
                 mlflow.log_metrics({f"val_{k}": v for k, v in val_m.items()})
@@ -304,9 +313,17 @@ def run(*, env: Environment):
                     input_example=input_example,
                 )
 
-                results.append({"model": name, "run_id": child_run.info.run_id, **test_m})
-                if test_m["brier_score"] < best_brier:
-                    best_brier = test_m["brier_score"]
+                results.append(
+                    {
+                        "model": name,
+                        "run_id": child_run.info.run_id,
+                        "val_brier_score": val_m["brier_score"],
+                        **test_m,
+                    }
+                )
+                # Selección estrictamente sobre validación (nunca sobre test).
+                if val_m["brier_score"] < best_val_brier:
+                    best_val_brier = val_m["brier_score"]
                     best_name = name
                     best_run_id = child_run.info.run_id
                     best_model = model
@@ -320,7 +337,7 @@ def run(*, env: Environment):
             reverse=True,
         )[:12]
         mlflow.log_param("best_model_roca_v3", best_name)
-        mlflow.log_metric("best_roca_v3_test_brier", best_brier)
+        mlflow.log_metric("best_roca_v3_val_brier", best_val_brier)
         mlflow.log_param("top_12_features_val", json.dumps([[k, round(v, 4)] for k, v in top_feats]))
 
     reg = mlflow.register_model(f"runs:/{best_run_id}/model", model_name)
@@ -335,10 +352,12 @@ def run(*, env: Environment):
                 "registered_model": model_name,
                 "version": reg.version,
                 "alias": "challenger",
+                "target": target_col,
                 "best_model": best_name,
-                "climatology_brier_test": brier_ref,
+                "climatology_brier_val": brier_ref_val,
+                "climatology_brier_test": brier_ref_test,
                 "top_12_features_val": [[k, round(v, 4)] for k, v in top_feats],
-                "results": sorted(results, key=lambda r: r["brier_score"]),
+                "results": sorted(results, key=lambda r: r["val_brier_score"]),
             },
             indent=2,
         )
@@ -348,5 +367,6 @@ def run(*, env: Environment):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     add_env_argument(parser)
+    parser.add_argument("--target", default=TARGET_COL, choices=["y_inicio_tormenta_3h", "y_tormenta_prox_3h"])
     args = parser.parse_args()
-    run(env=args.env)
+    run(env=args.env, target_col=args.target)

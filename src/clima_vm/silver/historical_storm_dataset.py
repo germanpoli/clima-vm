@@ -49,7 +49,9 @@ def build_silver_open_meteo(spark, *, env: Environment):
 
     dedup = expanded.withColumn(
         "_rn",
-        F.row_number().over(Window.partitionBy(utc).orderBy(F.col("fetched_at_utc").desc(), F.col("chunk_id").desc())),
+        F.row_number().over(
+            Window.partitionBy("location_id", utc).orderBy(F.col("fetched_at_utc").desc(), F.col("chunk_id").desc())
+        ),
     ).where(F.col("_rn") == 1)
 
     df = dedup.select(
@@ -167,6 +169,95 @@ def build_silver_metar(spark, *, env: Environment):
     return [r.asDict() for r in metrics]
 
 
+def transform_gold_storm_dataset(om_df, metar_df):
+    """Construye la grilla horaria continua por ubicación, calcula lags sin huecos y etiqueta inicio estricto (t, t+3h]."""
+    bounds = om_df.groupBy("location_id").agg(
+        F.min("hora_valida_utc").alias("min_utc"),
+        F.max("hora_valida_utc").alias("max_utc"),
+    )
+    grid = bounds.select(
+        "location_id",
+        F.explode(F.sequence("min_utc", "max_utc", F.expr("INTERVAL 1 HOUR"))).alias("hora_valida_utc"),
+    )
+
+    # Unir Open-Meteo sobre la grilla continua antes de calcular retardos y ventanas.
+    om_grid = (
+        grid.join(om_df, on=["location_id", "hora_valida_utc"], how="left")
+        .withColumn(
+            "hora_valida_local",
+            F.coalesce(
+                F.col("hora_valida_local"),
+                F.from_utc_timestamp("hora_valida_utc", LOCAL_ZONE).cast("timestamp_ntz"),
+            ),
+        )
+        .withColumn("zona_horaria", F.coalesce(F.col("zona_horaria"), F.lit(LOCAL_ZONE)))
+    )
+
+    # Anexar observación METAR por LEFT JOIN (un hueco de METAR no elimina la hora ni deforma los lags).
+    joined = om_grid.join(metar_df, on="hora_valida_utc", how="left")
+
+    w_ord = Window.partitionBy("location_id").orderBy("hora_valida_utc")
+    w_past3_inst = (
+        Window.partitionBy("location_id").orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(-3 * 3600, 0)
+    )
+    # Tres acumulados horarios consecutivos (t-2h, t-1h, t) equivalen a exactamente 3 horas de lluvia.
+    w_past3_acum = (
+        Window.partitionBy("location_id").orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(-2 * 3600, 0)
+    )
+    w_next3_legacy = (
+        Window.partitionBy("location_id").orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(0, 3 * 3600)
+    )
+    w_next6_legacy = (
+        Window.partitionBy("location_id").orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(0, 6 * 3600)
+    )
+    # Ventana estrictamente futura (t, t+3h] para inicio de tormenta sin incluir la hora base t.
+    w_strict_next3 = (
+        Window.partitionBy("location_id").orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(1, 3 * 3600)
+    )
+
+    obs_int = F.col("obs_tormenta").cast("int")
+
+    return (
+        joined.withColumn("delta_temp_1h", F.round(F.col("temperatura_c") - F.lag("temperatura_c", 1).over(w_ord), 2))
+        .withColumn(
+            "delta_presion_1h",
+            F.round(F.col("presion_nivel_mar_hpa") - F.lag("presion_nivel_mar_hpa", 1).over(w_ord), 2),
+        )
+        .withColumn(
+            "delta_presion_3h",
+            F.round(F.col("presion_nivel_mar_hpa") - F.lag("presion_nivel_mar_hpa", 3).over(w_ord), 2),
+        )
+        .withColumn("depresion_punto_rocio_c", F.round(F.col("temperatura_c") - F.col("punto_rocio_c"), 2))
+        .withColumn("cape_max_3h", F.max("cape_j_kg").over(w_past3_inst))
+        .withColumn("rafaga_max_3h", F.max("rafaga_kmh").over(w_past3_inst))
+        .withColumn("precip_acum_3h", F.round(F.sum("precipitacion_mm").over(w_past3_acum), 2))
+        .withColumn("hora_del_dia", F.hour("hora_valida_local"))
+        .withColumn("mes", F.month("hora_valida_local"))
+        .withColumn("y_tormenta_hora", obs_int)
+        .withColumn("y_tormenta_prox_3h", F.max(obs_int).over(w_next3_legacy))
+        .withColumn("y_tormenta_prox_6h", F.max(obs_int).over(w_next6_legacy))
+        .withColumn("n_obs_prox_3h", F.count(obs_int).over(w_strict_next3))
+        .withColumn("_alguna_ts_prox_3h", F.max(obs_int).over(w_strict_next3))
+        .withColumn(
+            "y_inicio_tormenta_3h",
+            F.when(obs_int.isNull(), F.lit(None))
+            .when(obs_int == 1, F.lit(None))
+            .when(F.col("_alguna_ts_prox_3h") == 1, F.lit(1))
+            .when(F.col("n_obs_prox_3h") == 3, F.lit(0))
+            .otherwise(F.lit(None))
+            .cast("int"),
+        )
+        .withColumn(
+            "motivo_elegibilidad_inicio_3h",
+            F.when(obs_int.isNull(), F.lit("sin_obs_inicial"))
+            .when(obs_int == 1, F.lit("tormenta_ya_activa"))
+            .when((F.col("_alguna_ts_prox_3h") == 1) | (F.col("n_obs_prox_3h") == 3), F.lit("elegible"))
+            .otherwise(F.lit("cobertura_futura_incompleta")),
+        )
+        .drop("_alguna_ts_prox_3h")
+    )
+
+
 def build_gold_storm_dataset(spark, *, env: Environment):
     env = Environment(env)
     silver_om = env.table("silver", "open_meteo_historico_horario")
@@ -183,34 +274,7 @@ def build_gold_storm_dataset(spark, *, env: Environment):
         F.col("humedad_relativa_pct").alias("obs_humedad_relativa_pct"),
     )
 
-    joined = om.join(metar, on="hora_valida_utc", how="inner")
-
-    w_ord = Window.orderBy("hora_valida_utc")
-    w_past3 = Window.orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(-3 * 3600, 0)
-    w_next3 = Window.orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(0, 3 * 3600)
-    w_next6 = Window.orderBy(F.col("hora_valida_utc").cast("long")).rangeBetween(0, 6 * 3600)
-
-    dataset = (
-        joined.withColumn("delta_temp_1h", F.round(F.col("temperatura_c") - F.lag("temperatura_c", 1).over(w_ord), 2))
-        .withColumn(
-            "delta_presion_1h",
-            F.round(F.col("presion_nivel_mar_hpa") - F.lag("presion_nivel_mar_hpa", 1).over(w_ord), 2),
-        )
-        .withColumn(
-            "delta_presion_3h",
-            F.round(F.col("presion_nivel_mar_hpa") - F.lag("presion_nivel_mar_hpa", 3).over(w_ord), 2),
-        )
-        .withColumn("depresion_punto_rocio_c", F.round(F.col("temperatura_c") - F.col("punto_rocio_c"), 2))
-        .withColumn("cape_max_3h", F.max("cape_j_kg").over(w_past3))
-        .withColumn("rafaga_max_3h", F.max("rafaga_kmh").over(w_past3))
-        .withColumn("precip_acum_3h", F.round(F.sum("precipitacion_mm").over(w_past3), 2))
-        .withColumn("hora_del_dia", F.hour("hora_valida_local"))
-        .withColumn("mes", F.month("hora_valida_local"))
-        .withColumn("y_tormenta_hora", F.col("obs_tormenta").cast("int"))
-        .withColumn("y_tormenta_prox_3h", F.max(F.col("obs_tormenta").cast("int")).over(w_next3))
-        .withColumn("y_tormenta_prox_6h", F.max(F.col("obs_tormenta").cast("int")).over(w_next6))
-    )
-
+    dataset = transform_gold_storm_dataset(om, metar)
     dataset.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(dataset_table)
     summary = (
         spark.table(dataset_table)
@@ -218,9 +282,14 @@ def build_gold_storm_dataset(spark, *, env: Environment):
             F.count("*").alias("filas_dataset"),
             F.min("hora_valida_local").cast("string").alias("inicio_local"),
             F.max("hora_valida_local").cast("string").alias("fin_local"),
+            F.sum(F.when(F.col("temperatura_c").isNull(), 1).otherwise(0)).alias("huecos_open_meteo"),
+            F.sum(F.when(F.col("y_tormenta_hora").isNull(), 1).otherwise(0)).alias("huecos_metar"),
             F.sum("y_tormenta_hora").alias("positivos_hora"),
-            F.sum("y_tormenta_prox_3h").alias("positivos_prox_3h"),
-            F.sum("y_tormenta_prox_6h").alias("positivos_prox_6h"),
+            F.sum("y_tormenta_prox_3h").alias("positivos_prox_3h_legacy"),
+            F.sum(F.when(F.col("motivo_elegibilidad_inicio_3h") == "elegible", 1).otherwise(0)).alias(
+                "elegibles_inicio_3h"
+            ),
+            F.sum("y_inicio_tormenta_3h").alias("positivos_inicio_3h"),
         )
         .first()
         .asDict()
