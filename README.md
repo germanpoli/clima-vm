@@ -1,74 +1,196 @@
-# clima_vm
+# CLIMA VM
 
-Proyecto Databricks para datos climaticos con arquitectura bronze → silver → gold.
+Plataforma meteorológica end-to-end para **Villa Mercedes (San Luis, Argentina)** construida sobre **Databricks** (Unity Catalog, Delta Lake, Serverless Compute, Lakeflow Jobs, MLflow y AI/BI Lakeview) con presupuesto operativo **USD 0**, orientada a ingesta confiable de fuentes públicas, evaluación en vivo sin fuga temporal y predicción probabilística de inicio de tormentas a 3 horas (`Roca v3.2`).
 
-| Capa | Destino | Responsabilidad prevista |
-| --- | --- | --- |
-| Bronze | `clima_vm.bronze` | Datos originales y metadatos de ingesta |
-| Silver | `clima_vm.silver` | Limpieza, normalizacion y deduplicacion |
-| Gold | `clima_vm.gold` | Agregados y productos de consumo |
+---
 
-La [ingesta manual Bronze de Open-Meteo](src/clima_vm/bronze/README.md)
-conserva pronósticos reales para Villa Mercedes en Delta.
-La [transformación Silver](src/clima_vm/silver/README.md) conserva una fila por hora
-y captura, con unidades explícitas, hora UTC y hora civil de Villa Mercedes.
-El bundle define un job manual de verificacion de acceso, con tres tareas
-en orden bronze → silver → gold. No crea esquemas ni tablas y no tiene schedule.
-La pipeline de ejemplo se retiro; no se configuran pipelines vacias.
+## Arquitectura
 
-## Desarrollo en Windows
+El sistema implementa una arquitectura **Medallion (`clima_vm.bronze` → `clima_vm.silver` → `clima_vm.gold`)** con aislamiento estricto de entornos (`dev` / `prod`) mediante prefijos y registro de modelos en Unity Catalog.
 
-Abrir esta carpeta (la que contiene `databricks.yml`) en VS Code.
-El interprete configurado es `${workspaceFolder}/.venv/Scripts/python.exe`.
-Python requerido: 3.12. Instalar las dependencias con `uv sync --dev`.
+```mermaid
+flowchart LR
+    subgraph Sources["Fuentes públicas (USD 0)"]
+        OM["Open-Meteo Forecast & Historical API"]
+        SMN["SMN (tiepre ZIP, ACP GeoRSS, RMA16)"]
+        IEM["IEM ASOS/METAR SAOR (METAR + SPECI)"]
+        REM["REM San Luis (Estaciones 42, 60, 88)"]
+    end
 
-```powershell
-.\.venv\Scripts\python.exe scripts/check_remote_spark.py --env dev --profile DEFAULT --catalog clima_vm
-databricks bundle validate --target dev --profile DEFAULT --strict
-databricks bundle validate --target prod --profile DEFAULT --strict
+    subgraph Bronze["clima_vm.bronze (Delta raw + SHA-256)"]
+        B_OM["open_meteo_raw / open_meteo_historical_raw"]
+        B_SMN["smn_observaciones_raw / smn_acp_raw / smn_radar_raw"]
+        B_IEM["iem_metar_saor_raw"]
+        B_REM["rem_san_luis_raw"]
+    end
+
+    subgraph Silver["clima_vm.silver (Normalizado, incremental y cuarentena)"]
+        S_OM["pronostico_horario / open_meteo_historico_horario"]
+        S_SMN["smn_observaciones / smn_boletin_nacional / smn_boletin_cuarentena / smn_acp"]
+        S_IEM["metar_saor_eventos / metar_saor_horario"]
+        S_REM["rem_observaciones_horarias"]
+        S_CTRL["control_procesamiento"]
+    end
+
+    subgraph Gold["clima_vm.gold + MLflow UC"]
+        G_DS["dataset_tormentas_horario"]
+        ML["MLflow + UC Models (roca_tormentas_3h @prod / tormenta_prob_3h @prod)"]
+        G_EM["predicciones_emitidas (appendOnly) -> pronostico_vigente_horario"]
+        G_EV["evaluacion_tormentas_vivo"]
+    end
+
+    subgraph Consumption["Consumo"]
+        WEB["Web local (serve_weather.py + Leaflet)"]
+        BI["Lakeview AI/BI Dashboard"]
+    end
+
+    OM --> B_OM --> S_OM
+    SMN --> B_SMN --> S_SMN
+    IEM --> B_IEM --> S_IEM
+    REM --> B_REM --> S_REM
+
+    S_OM -.-> S_CTRL
+    S_SMN -.-> S_CTRL
+    S_REM -.-> S_CTRL
+
+    S_OM --> G_DS --> ML
+    S_IEM --> G_DS
+    S_OM --> G_EM
+    ML --> G_EM
+    G_EM --> G_EV
+    S_SMN --> G_EV
+
+    G_EM --> WEB
+    G_EV --> WEB
+    S_SMN --> WEB
+    G_EM --> BI
+    G_EV --> BI
 ```
 
-La CLI de Databricks debe estar en PATH. En esta maquina tambien esta disponible en
-`C:\Users\German\.vscode\extensions\databricks.databricks-3.3.0-win32-x64\bin\databricks.exe`.
-Si `uv` no se reconoce, abrir una terminal nueva o usar
-`C:\Users\German\.local\bin\uv.exe`.
+---
 
-## Bundle y entornos
+## Decisiones técnicas clave
 
-`databricks.yml` define el catalogo y los esquemas como variables.
-`resources/clima_vm_validation.job.yml` define el job serverless y su entorno 5,
-compatible con el entorno Python del proyecto. Se conserva la version 5 ya
-configurada y comprobada en este workspace.
-`src/clima_vm/check_layer.py` contiene la comprobacion de acceso del job.
+- **Aislamiento cerrado `dev` / `prod` ([environment.py](src/clima_vm/environment.py), [test_environment.py](tests/test_environment.py)):**
+  - Un único catálogo `clima_vm` con prefijo `dev_` en tablas, modelos registrados y experimentos de MLflow.
+  - Contrato validado por AST: toda función `run(..., *, env)` comienza con `env = Environment(env)` y prohíbe nombres de catálogo/esquema hardcodeados.
+  - En [databricks.yml](databricks.yml), los schedules del bundle quedan `PAUSED` en `dev` y `UNPAUSED` únicamente en `prod`, sin credenciales ni hosts personales versionados.
 
-Todos los módulos de ingesta, transformación, entrenamiento y consulta requieren
-`--env dev` o `--env prod`. Los jobs lo toman de `${bundle.target}` mediante
-[src/run_job.py](src/run_job.py). El [resolvedor](src/clima_vm/environment.py)
-mantiene los tres esquemas. El prefijo se aplica al nombre de tabla o modelo.
-También se separan los experimentos de MLflow. No hay sustitución de un entorno
-por otro cuando falta una tabla o un modelo.
+- **Emisiones inmutables y evaluación sin fuga ([forecast_current.py](src/clima_vm/gold/forecast_current.py), [live_evaluation.py](src/clima_vm/gold/live_evaluation.py)):**
+  - `gold.predicciones_emitidas` opera con `delta.appendOnly=true` y `MERGE` de solo inserción por `(run_id, location_id, hora_valida_utc, modelo_version)` usando el `{{job.run_id}}` de Lakeflow.
+  - `gold.evaluacion_tormentas_vivo` evalúa únicamente predicciones congeladas con `emitida_at_utc < hora_valida_utc`, separando observación de superficie (`smn_observaciones`) de avisos de corto plazo (`smn_acp`).
 
-| Destino | Ejemplo de tabla | Modelo operativo | Horarios del bundle |
-|---|---|---|---|
-| dev | `clima_vm.gold.dev_predicciones_emitidas` | `clima_vm.gold.dev_tormenta_prob_3h@baseline` | Pausados |
-| prod | `clima_vm.gold.predicciones_emitidas` | `clima_vm.gold.tormenta_prob_3h@prod` | Activos |
+- **Grilla horaria continua y etiqueta de inicio estricto ([historical_storm_dataset.py](src/clima_vm/silver/historical_storm_dataset.py)):**
+  - Construye una grilla horaria UTC continua por `location_id` (`sequence(..., INTERVAL 1 HOUR)`) antes de calcular lags y acumulados móviles, anexando `metar_saor_horario` vía `LEFT JOIN` para que los huecos observacionales no deformen las derivadas temporales.
+  - Define `y_inicio_tormenta_3h` sobre la ventana estrictamente futura `(t, t+3h]` (`rangeBetween(1, 3 * 3600)`), excluyendo horas con tormenta ya activa al corte o cobertura futura incompleta (`motivo_elegibilidad_inicio_3h`).
+  - Incorpora reportes especiales `SPECI` (`report_type=3,4`) de Villa Reynolds (`SAOR` / WIGOS `0-20000-0-87448`) en `silver.metar_saor_eventos`.
 
-Para preparar un desarrollo limpio, una vez autorizado, cargar los históricos de Open-Meteo e IEM
-con `--env dev`, construir `clima_vm.silver.historical_storm_dataset --env dev`
-y entrenar el modelo base en el job de desarrollo. El entrenamiento base establece
-`@baseline` únicamente en el modelo dev. Entrenar v2 puede cambiar `@challenger`
-sin alterar la firma utilizada por el pronóstico. En producción el entrenamiento
-sigue actualizando solo `@challenger`. La falta del modelo propio detiene la publicación.
+- **Incrementalidad, semántica meteorológica y concurrencia Delta ([observability.py](src/clima_vm/observability.py), [smn_boletin_nacional.py](src/clima_vm/silver/smn_boletin_nacional.py)):**
+  - `silver.control_procesamiento` filtra entradas ya procesadas (`LEFT ANTI JOIN`), registra métricas por corrida/intento y redacta credenciales o tokens (`sanitize_error`) antes de persistir fallos.
+  - El registro de control incluye predicado explícito `t.transformer = '...'` en el `MERGE INTO` y reintento acotado con backoff exponencial + jitter ante conflictos de concurrencia Delta; en [clima_vm_smn.job.yml](resources/clima_vm_smn.job.yml) se secuencian los dos consumidores de `smn_observaciones_raw` para evitar colisiones de escritura.
+  - `smn_boletin_nacional` interpreta negaciones y fenómenos en proximidad (`"tormenta sin precipitación"`, `"relámpagos sin truenos"`, `"en la hora anterior"`, `"a la vista"`) y deriva líneas inválidas a `silver.smn_boletin_cuarentena`.
 
-Para abrir la web local sobre los datos actuales de producción en modo de lectura,
-usar `.\.venv\Scripts\python.exe scripts/serve_weather.py --env prod`.
-Para pruebas locales apuntar a `--env dev`. Ver el [contrato de emisiones](src/clima_vm/gold/README.md)
-y las [pruebas sin sesión remota](tests/README.md).
+- **Modelado probabilístico `Roca v3.2` ([roca_features.py](src/clima_vm/ml/roca_features.py), [splits.py](src/clima_vm/ml/splits.py), [train_roca_v3.py](src/clima_vm/ml/train_roca_v3.py)):**
+  - 31 features físicas y de trayectoria prevista en `(t, t+3h]` (`lifted_index`, `cin_abs`, `cape`, `chaparrones_convectivos`, nubosidad por capa, presión, ráfagas y estacionalidad cíclica).
+  - Split temporal en 3 bloques (`70 % / 15 % / 15 %`) con purga de 3 horas entre fronteras, calibración sigmoide *out-of-fold* con `GroupKFold(5)` sobre bloques semanales de 7 días y selección de modelo exclusivamente sobre validación.
 
-El aislamiento es de resolución de nombres en la aplicación. No cambia permisos de Unity Catalog.
-Las versiones previamente desplegadas conservan su comportamiento hasta actualizar el bundle.
-La validación comprueba configuración, sin desplegar ni ejecutar jobs.
-Ver [continue.md](continue.md) y [SEGUIMIENTO.md](SEGUIMIENTO.md).
+- **Web local transparente ([serve_weather.py](scripts/serve_weather.py), [web/](web/index.html)):**
+  - Sirve en `http://127.0.0.1:8765` consultando `clima_vm.gold` y `clima_vm.silver` vía Databricks SQL Statement Execution API con caché TTL de 5 minutos, política unificada de riesgo (`v1`: `20 %` moderado / `40 %` alto), 3 estados explícitos para fuentes SMN (nunca convierte errores en listas vacías) y mapa Leaflet con polígonos GeoRSS ACP.
 
-Documentacion oficial: [bundles](https://docs.databricks.com/aws/en/dev-tools/bundles/)
-y [entornos serverless](https://docs.databricks.com/aws/en/compute/serverless/dependencies/).
+---
+
+## Métricas verificadas (`prod`, al 17/12/2026)
+
+| Componente | Alcance observado | Métricas clave |
+|---|---|---|
+| Histórico `gold.dataset_tormentas_horario` | `2025-08-31 21:00` → `2026-12-12 20:00` ART | `11.232` filas, `0` huecos Open-Meteo, `307` huecos METAR, `281` horas con tormenta, `10.466` ventanas elegibles (`296` inicios a 3h) |
+| Cobertura `SAOR` METAR + SPECI | `2025-09-01` → `2026-12-17` (`report_type=3,4`) | `11.280` reportes (`11.015` METAR + `265` SPECI), `11.016` horas, `294` episodios (`78` con SPECI, `12` exclusivos SPECI), anticipación promedio `32.4 min` (máx. `55.0 min`) |
+| Boletín nacional `silver.smn_boletin_nacional` | `2026-12-12 00:00` → `2026-12-17 12:00` UTC | `4.115` reportes en `121` estaciones, `0` líneas en cuarentena, `0` textos en revisión |
+| Modelo `clima_vm.gold.roca_tormentas_3h` v3 (`@prod`) | Evaluación en `test` sobre `y_inicio_tormenta_3h` | `roca_v32_hgb_reg_oof_sigmoid`: Brier `0.04442` (**BSS `+15.01 %`**), Log Loss `0.16057`, ROC-AUC `0.87538`, PR-AUC `0.29242`, ECE `0.01645` |
+
+---
+
+## Orquestación Lakeflow (DABs)
+
+| Archivo | Schedule (`America/Argentina/San_Luis`) | Flujo de tareas |
+|---|---|---|
+| [resources/clima_vm_open_meteo.job.yml](resources/clima_vm_open_meteo.job.yml) | Cada 3 horas (`0 0 */3 * * ?`) | `bronze_open_meteo` → `silver_pronostico_horario` → `gold_pronostico_vigente` |
+| [resources/clima_vm_smn.job.yml](resources/clima_vm_smn.job.yml) | Horario (`0 5 * * * ?`) | `bronze_smn_observaciones` → `silver_smn_observaciones` → `silver_smn_boletin_nacional`; en paralelo `bronze_smn_acp` → `silver_smn_acp`; `gold_evaluacion_vivo` tras ambos Silver |
+| [resources/clima_vm_rem.job.yml](resources/clima_vm_rem.job.yml) | Horario (`0 12 * * * ?`) | `bronze_rem_san_luis` → `silver_rem_observaciones` |
+| [resources/clima_vm_train_roca_v3.job.yml](resources/clima_vm_train_roca_v3.job.yml) | Manual | Entrenamiento y registro de `roca_tormentas_3h` (`@challenger`) |
+| [resources/clima_vm_train_storm.job.yml](resources/clima_vm_train_storm.job.yml) | Manual | Entrenamiento baseline `tormenta_prob_3h` |
+| [resources/clima_vm_train_storm_v2.job.yml](resources/clima_vm_train_storm_v2.job.yml) | Manual | Entrenamiento candidato v2 de `tormenta_prob_3h` |
+| [resources/clima_vm_validation.job.yml](resources/clima_vm_validation.job.yml) | Manual | Validación de acceso por capa (`bronze` → `silver` → `gold`) |
+
+---
+
+## Estructura del repositorio
+
+```text
+├── databricks.yml                 # Configuración Declarative Automation Bundle (dev / prod)
+├── pyproject.toml                 # Dependencias y configuración Ruff / Python 3.12
+├── dashboards/
+│   └── clima_vm_tormentas.lvdash.json  # Dashboard AI/BI Lakeview
+├── resources/                     # Definiciones de Lakeflow Jobs
+├── scripts/
+│   ├── check_remote_spark.py      # Verificación de sesión serverless y acceso UC
+│   └── serve_weather.py           # Servidor HTTP local + API sobre SQL Warehouse
+├── src/
+│   ├── run_job.py                 # Entrypoint unificado para tareas serverless
+│   └── clima_vm/
+│       ├── environment.py         # Resolución cerrada dev / prod
+│       ├── observability.py       # Control incremental, redacción y reintentos Delta
+│       ├── bronze/                # Ingesta Open-Meteo, SMN, REM San Luis e IEM METAR
+│       ├── silver/                # Normalización, boletín nacional, METAR+SPECI y diagnóstico
+│       ├── gold/                  # Emisiones congeladas, vigente y evaluación en vivo
+│       └── ml/                    # Features, splits con purga y entrenamiento MLflow/UC
+├── tests/                         # Suite unitaria sin sesión remota (105 tests)
+└── web/                           # Interfaz Simple / Mapa Leaflet / Técnico
+```
+
+---
+
+## Comandos reproducibles (Windows PowerShell)
+
+### 1. Entorno local, linter y tests unitarios
+
+```powershell
+uv sync --dev
+.\.venv\Scripts\python.exe -m ruff check src tests scripts
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+### 2. Validación de bundle y conectividad Databricks
+
+Asegurate de tener el CLI de Databricks en `PATH` y un perfil autenticado (por ejemplo `DEFAULT`):
+
+```powershell
+databricks bundle validate --strict --target dev --profile DEFAULT
+databricks bundle validate --strict --target prod --profile DEFAULT
+.\.venv\Scripts\python.exe scripts/check_remote_spark.py --env dev --profile DEFAULT --catalog clima_vm
+```
+
+### 3. Reconstrucción histórica y diagnóstico regional
+
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m clima_vm.bronze.historical.iem_metar_saor --env dev --start-date 2025-09-01 --end-date 2026-12-17 --report-types 3,4 --profile DEFAULT
+.\.venv\Scripts\python.exe -m clima_vm.silver.historical_storm_dataset --env dev --profile DEFAULT
+.\.venv\Scripts\python.exe -m clima_vm.silver.regional_diagnostics --env dev --profile DEFAULT
+```
+
+### 4. Aplicación web local
+
+```powershell
+.\.venv\Scripts\python.exe scripts/serve_weather.py --env prod --profile DEFAULT
+```
+
+Disponible en `http://127.0.0.1:8765`. Para pruebas de desarrollo usar `--env dev`.
+
+---
+
+## Documentación adicional
+
+- [Estado del proyecto y bitácora operativa](continue.md)
+- [Seguimiento por entrega](SEGUIMIENTO.md)
+- [Capas Bronze](src/clima_vm/bronze/README.md) · [Silver](src/clima_vm/silver/README.md) · [Gold](src/clima_vm/gold/README.md) · [Pruebas](tests/README.md)

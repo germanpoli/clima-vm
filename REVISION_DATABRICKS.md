@@ -9,8 +9,8 @@ Fecha: 11 de diciembre de 2026. Perfil autorizado: `DEFAULT`.
 
 La instalacion del entorno Python del proyecto funciona y se pudo ejecutar
 PySpark remoto mediante Databricks Connect con compute serverless.
-La autenticacion corresponde a `yosoyelpoli@gmail.com` en
-`https://dbc-6eb5bcc7-a40e.cloud.databricks.com`.
+La autenticacion corresponde a `<workspace-user>` en
+`https://<databricks-workspace-host>`.
 
 | Comprobacion | Resultado |
 | --- | --- |
@@ -65,7 +65,7 @@ Una validacion correcta no demuestra que la logica completa del ETL funcione.
 ## Observaciones del proyecto
 
 - El codigo sigue siendo la plantilla de taxis de NYC, no un ETL de clima.
-- `dev` apunta al esquema `yosoyelpoli` y `prod` al esquema `prod`.
+- `dev` apunta al esquema `<workspace-user>` y `prod` al esquema `prod`.
   Ninguno aparece en el listado actual del catalogo. Conviene definir el destino
   de las tablas antes del primer despliegue; no se modifico esa configuracion.
 - `.vscode/settings.json` usa `.venv/bin/python`, una ruta de Linux/macOS.

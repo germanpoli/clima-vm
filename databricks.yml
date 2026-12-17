@@ -6,10 +6,6 @@ bundle:
 include:
   - resources/*.yml
 
-sync:
-  exclude:
-    - "*.bak"
-
 variables:
   schedule_status:
     description: Los horarios se activan únicamente en producción
@@ -31,15 +27,12 @@ targets:
   dev:
     mode: development
     default: true
-    workspace:
-      host: https://dbc-6eb5bcc7-a40e.cloud.databricks.com
   prod:
     mode: production
     variables:
       schedule_status: UNPAUSED
     workspace:
-      host: https://dbc-6eb5bcc7-a40e.cloud.databricks.com
-      root_path: /Workspace/Users/yosoyelpoli@gmail.com/.bundle/${bundle.name}/${bundle.target}
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
     permissions:
-      - user_name: yosoyelpoli@gmail.com
+      - user_name: ${workspace.current_user.userName}
         level: CAN_MANAGE

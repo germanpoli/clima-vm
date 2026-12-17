@@ -1,7 +1,7 @@
 [project]
 name = "clima_vm"
 version = "0.0.1"
-authors = [{ name = "yosoyelpoli@gmail.com" }]
+authors = [{ name = "Germán" }]
 requires-python = "==3.12.*"
 dependencies = [
     # Any dependencies for jobs and pipelines in this project can be added here
