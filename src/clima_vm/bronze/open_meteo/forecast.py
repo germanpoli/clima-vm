@@ -21,8 +21,17 @@ FIELDS = (
     "pressure_msl",
     "precipitation_probability",
     "precipitation",
+    "rain",
+    "showers",
     "weather_code",
     "cape",
+    "convective_inhibition",
+    "lifted_index",
+    "vapour_pressure_deficit",
+    "cloud_cover",
+    "cloud_cover_low",
+    "cloud_cover_mid",
+    "cloud_cover_high",
     "wind_speed_10m",
     "wind_direction_10m",
     "wind_gusts_10m",
@@ -70,7 +79,9 @@ def validate(raw, params):
     ):
         raise ValueError("La respuesta no cubre la ventana horaria UTC solicitada")
     for field in fields:
-        if not data["hourly_units"].get(field) or len(hourly[field]) != len(times):
+        unit = data["hourly_units"].get(field)
+        valid_unit = unit in ("", "°C") if field == "lifted_index" else bool(unit)
+        if not valid_unit or len(hourly[field]) != len(times):
             raise ValueError(f"Serie incompleta o unidad ausente: {field}")
     return {
         "hours": len(times),

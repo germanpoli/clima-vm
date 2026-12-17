@@ -36,6 +36,17 @@ resources:
               - clima_vm.silver.smn_observations
               - --env
               - "${bundle.target}"
+        - task_key: silver_smn_boletin_nacional
+          depends_on:
+            - task_key: silver_smn_observaciones
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.silver.smn_boletin_nacional
+              - --env
+              - "${bundle.target}"
         - task_key: bronze_smn_acp
           environment_key: default
           spark_python_task:

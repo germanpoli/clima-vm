@@ -5,11 +5,19 @@ import math
 import os
 from datetime import UTC, datetime
 
+import pandas as pd
 from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, StringType, StructField, StructType, TimestampType
 
 from clima_vm.environment import Environment, add_env_argument
+from clima_vm.ml.roca_features import FEATURE_COLS_ROCA_V3, RAW_COLS, engineer_features_roca_v3
+
+ROCA_GOLD_COLUMNS = (
+    ("prob_roca_inicio_3h_ml", "DOUBLE"),
+    ("prob_roca_inicio_3h_pct", "DOUBLE"),
+    ("modelo_roca_version", "STRING"),
+)
 
 ML_FEATURES = [
     "temperatura_c",
@@ -142,6 +150,103 @@ def resolve_model(client, *, env: Environment) -> tuple[str, int]:
     return name, version
 
 
+def _is_missing_model_error(exc: Exception) -> bool:
+    if isinstance(exc, LookupError):
+        return True
+    code = str(getattr(exc, "error_code", "") or "").upper()
+    if code in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", "ENDPOINT_NOT_FOUND"}:
+        return True
+    msg = str(exc).upper()
+    return any(tok in msg for tok in ("RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", "NOT FOUND", "DOES NOT EXIST"))
+
+
+def resolve_roca_model(client, *, env: Environment) -> tuple[str, int] | None:
+    """Resuelve el modelo Roca v3.2. En DEV es obligatorio; en PROD tolera ausencia de @prod."""
+    env = Environment(env)
+    name = env.model("roca_tormentas_3h")
+    try:
+        registered = client.get_model_version_by_alias(name, env.roca_alias)
+    except Exception as exc:
+        if env is Environment.PROD and _is_missing_model_error(exc):
+            return None
+        raise
+    version = int(registered.version)
+    if version < 1:
+        raise ValueError("Versión de modelo inválida")
+    return name, version
+
+
+def _with_null_roca_columns(gold_df: DataFrame) -> DataFrame:
+    return (
+        gold_df.withColumn("prob_roca_inicio_3h_ml", F.lit(None).cast("double"))
+        .withColumn("prob_roca_inicio_3h_pct", F.lit(None).cast("double"))
+        .withColumn("modelo_roca_version", F.lit(None).cast("string"))
+    )
+
+
+def attach_roca_v3_probability(
+    spark, silver_df: DataFrame, gold_df: DataFrame, roca_model_uri: str | None
+) -> DataFrame:
+    """Calcula features de Roca v3.2 por emisión y agrega probabilidad de inicio de tormenta."""
+    if roca_model_uri is None:
+        return _with_null_roca_columns(gold_df)
+    silver_cols = set(silver_df.columns)
+    if not set(RAW_COLS).issubset(silver_cols):
+        return _with_null_roca_columns(gold_df)
+
+    w_latest_capture = Window.partitionBy("location_id").orderBy(
+        F.col("fetched_at_utc").desc(), F.col("ingest_id").desc()
+    )
+    latest_pdf = (
+        silver_df.withColumn("_cap_rank", F.dense_rank().over(w_latest_capture))
+        .where(F.col("_cap_rank") == 1)
+        .select("location_id", "ingest_id", "hora_valida_utc", "hora_valida_local", *RAW_COLS)
+        .toPandas()
+    )
+    if latest_pdf.empty or latest_pdf["lifted_index_c"].isna().all():
+        return _with_null_roca_columns(gold_df)
+
+    import mlflow.sklearn
+
+    model = mlflow.sklearn.load_model(roca_model_uri)
+    if list(getattr(model, "feature_names_in_", FEATURE_COLS_ROCA_V3)) != FEATURE_COLS_ROCA_V3:
+        raise ValueError(f"El modelo {roca_model_uri} no admite las 31 features de Roca v3.2")
+    positive = list(model.classes_).index(1)
+
+    scored_rows = []
+    for (loc, _ingest_id), group_df in latest_pdf.groupby(["location_id", "ingest_id"], sort=False):
+        feat_df = engineer_features_roca_v3(group_df)
+        valid_times = set(pd.to_datetime(group_df["hora_valida_utc"], utc=True))
+        feat_df = feat_df[feat_df["hora_valida_utc"].isin(valid_times)].reset_index(drop=True)
+        X = feat_df[FEATURE_COLS_ROCA_V3].astype("float64")
+        probs = model.predict_proba(X)[:, positive]
+        if len(probs) != len(feat_df) or not all(math.isfinite(float(p)) and 0.0 <= float(p) <= 1.0 for p in probs):
+            raise ValueError("Probabilidades de Roca incompletas o fuera de rango")
+        for ts, p in zip(feat_df["hora_valida_utc"], probs, strict=True):
+            p_val = float(p)
+            scored_rows.append(
+                (
+                    str(loc),
+                    ts.to_pydatetime().replace(tzinfo=UTC),
+                    round(p_val, 4),
+                    round(p_val * 100.0, 1),
+                    roca_model_uri,
+                )
+            )
+
+    roca_schema = StructType(
+        [
+            StructField("location_id", StringType(), False),
+            StructField("hora_valida_utc", TimestampType(), False),
+            StructField("prob_roca_inicio_3h_ml", DoubleType(), True),
+            StructField("prob_roca_inicio_3h_pct", DoubleType(), True),
+            StructField("modelo_roca_version", StringType(), True),
+        ]
+    )
+    roca_scores_df = spark.createDataFrame(scored_rows, schema=roca_schema)
+    return gold_df.join(roca_scores_df, on=["location_id", "hora_valida_utc"], how="left")
+
+
 def attach_ml_storm_probability(spark, gold_df: DataFrame, model_uri: str) -> DataFrame:
     import mlflow.sklearn
 
@@ -205,9 +310,13 @@ def run(spark, dry_run: bool, *, env: Environment, run_id: str | None = None) ->
         gold_with_features.orderBy(F.col("hora_valida_local").desc()).show(24, truncate=False)
         return
     mlflow.set_registry_uri("databricks-uc")
-    name, model_version = resolve_model(MlflowClient(), env=env)
+    client = MlflowClient()
+    name, model_version = resolve_model(client, env=env)
     model_uri = f"models:/{name}/{model_version}"
-    scored_df = attach_ml_storm_probability(spark, gold_with_features, model_uri).select(
+    roca_resolved = resolve_roca_model(client, env=env)
+    roca_model_uri = f"models:/{roca_resolved[0]}/{roca_resolved[1]}" if roca_resolved else None
+    scored_baseline = attach_ml_storm_probability(spark, gold_with_features, model_uri)
+    scored_df = attach_roca_v3_probability(spark, silver_df, scored_baseline, roca_model_uri).select(
         "location_id",
         "hora_valida_utc",
         "hora_valida_local",
@@ -231,6 +340,9 @@ def run(spark, dry_run: bool, *, env: Environment, run_id: str | None = None) ->
         "prob_tormenta_3h_ml",
         "prob_tormenta_3h_pct",
         "modelo_tormenta_version",
+        "prob_roca_inicio_3h_ml",
+        "prob_roca_inicio_3h_pct",
+        "modelo_roca_version",
     )
 
     if dry_run:
@@ -243,6 +355,7 @@ def run(spark, dry_run: bool, *, env: Environment, run_id: str | None = None) ->
                 "codigo_tiempo_wmo",
                 "nivel_riesgo_tormenta",
                 "prob_tormenta_3h_pct",
+                "prob_roca_inicio_3h_pct",
             )
             .orderBy(F.col("hora_valida_local").desc())
             .show(24, truncate=False)
@@ -287,6 +400,12 @@ def publish(spark, scored_df: DataFrame, *, env: Environment, run_id: str | None
         TBLPROPERTIES ('delta.appendOnly' = 'true')
         AS SELECT * FROM {emitted} WHERE FALSE
     """).collect()
+    existing_history_cols = {c.name for c in spark.table(history).schema.fields}
+    missing_history_cols = [
+        f"{col_name} {col_type}" for col_name, col_type in ROCA_GOLD_COLUMNS if col_name not in existing_history_cols
+    ]
+    if missing_history_cols:
+        spark.sql(f"ALTER TABLE {history} ADD COLUMNS ({', '.join(missing_history_cols)})").collect()
     frozen = spark.sql(f"""
         MERGE INTO {history} AS t USING {emitted} AS s
         ON t.run_id = s.run_id AND t.location_id = s.location_id
@@ -302,6 +421,7 @@ def publish(spark, scored_df: DataFrame, *, env: Environment, run_id: str | None
         ("prob_tormenta_3h_ml", "DOUBLE"),
         ("prob_tormenta_3h_pct", "DOUBLE"),
         ("modelo_tormenta_version", "STRING"),
+        *ROCA_GOLD_COLUMNS,
     ):
         if col_name not in existing_cols:
             spark.sql(f"ALTER TABLE {gold} ADD COLUMNS ({col_name} {col_type})").collect()

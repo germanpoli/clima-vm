@@ -28,6 +28,10 @@ class Environment(StrEnum):
         # El challenger de v2 tiene otra firma. En dev solo puntuamos con el baseline.
         return "baseline" if self is Environment.DEV else "prod"
 
+    @property
+    def roca_alias(self) -> str:
+        return "challenger" if self is Environment.DEV else "prod"
+
     def experiment(self, path: str) -> str:
         parent, name = path.rsplit("/", 1)
         return f"{parent}/{self.prefix}{name}"

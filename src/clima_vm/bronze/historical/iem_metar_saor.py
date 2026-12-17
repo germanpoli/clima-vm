@@ -15,6 +15,9 @@ from clima_vm.environment import Environment, add_env_argument
 ENDPOINT = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 STATION = "SAOR"
 WIGOS_ID = "0-20000-0-87448"
+VALID_REPORT_TYPES = ("3", "4")
+REQUIRED_COLUMNS = {"station", "valid", "tmpc", "dwpc", "relh", "drct", "sknt", "mslp", "p01m", "wxcodes", "metar"}
+
 SCHEMA = """
     artifact_id STRING,
     station STRING,
@@ -33,7 +36,27 @@ def in_databricks_job() -> bool:
     return bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
 
 
-def fetch_metar_csv(start: date, end: date) -> dict:
+def parse_report_types(raw: str) -> tuple[str, ...]:
+    """Valida y normaliza tipos de reporte IEM (subconjunto no vacío de {'3', '4'})."""
+    rts: list[str] = []
+    for token in raw.split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        if tok not in VALID_REPORT_TYPES:
+            raise ValueError(f"report_type inválido: {tok!r}. Permitidos: {VALID_REPORT_TYPES}")
+        if tok not in rts:
+            rts.append(tok)
+    if not rts:
+        raise ValueError("Debe especificarse al menos un report_type ('3' y/o '4')")
+    return tuple(sorted(rts))
+
+
+def fetch_metar_csv(start: date, end: date, *, report_types: tuple[str, ...] = ("3", "4")) -> dict:
+    rt_norm = tuple(sorted(set(report_types)))
+    if not rt_norm or not set(rt_norm).issubset(VALID_REPORT_TYPES):
+        raise ValueError(f"report_types inválidos: {report_types!r}")
+
     params = [
         ("station", STATION),
         ("data", "tmpc"),
@@ -58,17 +81,26 @@ def fetch_metar_csv(start: date, end: date) -> dict:
         ("missing", "M"),
         ("trace", "T"),
         ("direct", "no"),
-        ("report_type", "3"),
+        *[("report_type", rt) for rt in rt_norm],
     ]
     url = ENDPOINT + "?" + urlencode(params)
     req = Request(url, headers={"User-Agent": "clima_vm/0.1"})
     with urlopen(req, timeout=60) as resp:
         raw = resp.read().decode("utf-8")
-    rows = list(csv.DictReader(io.StringIO(raw)))
+    reader = csv.DictReader(io.StringIO(raw))
+    fieldnames = set(reader.fieldnames or ())
+    if not REQUIRED_COLUMNS.issubset(fieldnames):
+        missing = sorted(REQUIRED_COLUMNS - fieldnames)
+        raise ValueError(f"CSV METAR IEM sin columnas requeridas: {missing}")
+    rows = list(reader)
     if not rows:
         raise ValueError(f"Sin observaciones METAR para {STATION} en {start}..{end}")
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    artifact_id = hashlib.sha256(f"{STATION}|{start.isoformat()}|{end.isoformat()}".encode()).hexdigest()
+    if rt_norm == ("3",):
+        seed = f"{STATION}|{start.isoformat()}|{end.isoformat()}"
+    else:
+        seed = f"{STATION}|{start.isoformat()}|{end.isoformat()}|rt={','.join(rt_norm)}"
+    artifact_id = hashlib.sha256(seed.encode()).hexdigest()
     return {
         "artifact_id": artifact_id,
         "station": STATION,
@@ -83,12 +115,12 @@ def fetch_metar_csv(start: date, end: date) -> dict:
     }
 
 
-def run(spark, start: date, end: date, *, env: Environment):
+def run(spark, start: date, end: date, *, env: Environment, report_types: tuple[str, ...] = ("3", "4")):
     env = Environment(env)
     table = env.table("bronze", "iem_metar_saor_raw")
     spark.sql("SET TIME ZONE 'UTC'")
     spark.sql(f"CREATE TABLE IF NOT EXISTS {table} ({SCHEMA}) USING DELTA").collect()
-    record = fetch_metar_csv(start, end)
+    record = fetch_metar_csv(start, end, report_types=report_types)
     spark.createDataFrame([record], schema=SCHEMA).createOrReplaceTempView("vm_iem_metar_source")
     metrics = spark.sql(f"""
         MERGE INTO {table} AS t
@@ -104,6 +136,7 @@ def run(spark, start: date, end: date, *, env: Environment):
                 "station": STATION,
                 "start_date": start.isoformat(),
                 "end_date": end.isoformat(),
+                "report_types": list(report_types),
                 "row_count": record["row_count"],
                 "sha256": record["payload_sha256"],
                 "merge": [r.asDict() for r in metrics],
@@ -117,8 +150,10 @@ if __name__ == "__main__":
     add_env_argument(parser)
     parser.add_argument("--start-date", default="2025-09-01")
     parser.add_argument("--end-date", default="2026-12-12")
+    parser.add_argument("--report-types", default="3,4", help="Tipos IEM separados por coma (3=METAR, 4=SPECI)")
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
+    rt_tuple = parse_report_types(args.report_types)
     in_job = in_databricks_job()
     if in_job:
         from pyspark.sql import SparkSession
@@ -129,7 +164,13 @@ if __name__ == "__main__":
 
         session = DatabricksSession.builder.profile(args.profile).serverless().getOrCreate()
     try:
-        run(session, date.fromisoformat(args.start_date), date.fromisoformat(args.end_date), env=args.env)
+        run(
+            session,
+            date.fromisoformat(args.start_date),
+            date.fromisoformat(args.end_date),
+            env=args.env,
+            report_types=rt_tuple,
+        )
     finally:
         if not in_job:
             session.stop()

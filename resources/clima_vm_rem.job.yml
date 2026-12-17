@@ -1,0 +1,41 @@
+# Pipeline programado Bronze -> Silver de estaciones REM San Luis (42, 60 y 88).
+resources:
+  jobs:
+    clima_vm_rem:
+      name: "[${bundle.target}] Clima VM · REM San Luis (Bronze → Silver)"
+      description: Captura horaria de estaciones REM San Luis (Villa Mercedes, Villa Reynolds y AgroZAL) en Bronze y normalizacion en Silver.
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 12 * * * ?"
+        timezone_id: "America/Argentina/San_Luis"
+        pause_status: ${var.schedule_status}
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        pipeline: rem_medallion
+      tasks:
+        - task_key: bronze_rem_san_luis
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.bronze.rem.reports
+              - --env
+              - "${bundle.target}"
+        - task_key: silver_rem_observaciones
+          depends_on:
+            - task_key: bronze_rem_san_luis
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.silver.rem_observations
+              - --env
+              - "${bundle.target}"
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

@@ -64,14 +64,18 @@ def test_resolve_once_and_publish_in_order(target, prefix, alias):
     assert args["issued"].utcoffset().total_seconds() == 0
     assert f"CREATE TABLE IF NOT EXISTS clima_vm.gold.{prefix}predicciones_emitidas " in sql[1]
     assert "'delta.appendOnly' = 'true'" in sql[1]
-    assert sql[2].startswith(f"MERGE INTO clima_vm.gold.{prefix}predicciones_emitidas ")
+    assert sql[2].startswith(f"ALTER TABLE clima_vm.gold.{prefix}predicciones_emitidas ADD COLUMNS (")
+    assert sql[3].startswith(f"MERGE INTO clima_vm.gold.{prefix}predicciones_emitidas ")
     for key in ("run_id", "location_id", "hora_valida_utc", "modelo_version"):
-        assert f"t.{key} = s.{key}" in sql[2]
-    assert sql[2].endswith("WHEN NOT MATCHED THEN INSERT *")
-    assert all(command not in sql[2] for command in ("UPDATE", "DELETE", "WHEN MATCHED"))
+        assert f"t.{key} = s.{key}" in sql[3]
+    assert sql[3].endswith("WHEN NOT MATCHED THEN INSERT *")
+    assert all(command not in sql[3] for command in ("UPDATE", "DELETE", "WHEN MATCHED"))
     assert sql[-1].startswith(f"MERGE INTO clima_vm.gold.{prefix}pronostico_vigente_horario ")
     assert "WHEN MATCHED THEN UPDATE" in sql[-1]
-    spark.table.assert_called_once_with(f"clima_vm.gold.{prefix}pronostico_vigente_horario")
+    assert [call.args[0] for call in spark.table.call_args_list] == [
+        f"clima_vm.gold.{prefix}predicciones_emitidas",
+        f"clima_vm.gold.{prefix}pronostico_vigente_horario",
+    ]
 
 
 def test_missing_dev_alias_never_falls_back_to_prod():
@@ -88,11 +92,14 @@ def test_failed_freeze_stops_before_touching_current():
     select.isEmpty.return_value = False
     merge = Mock()
     merge.collect.side_effect = RuntimeError("falló el histórico")
+    spark.table.return_value.schema.fields = [
+        SimpleNamespace(name=col) for col, _ in gold.ROCA_GOLD_COLUMNS
+    ]
     spark.sql.side_effect = [select, Mock(), merge]
     with pytest.raises(RuntimeError, match="histórico"):
         gold.publish(spark, Mock(), env="dev", run_id="42", model_version=1)
     assert not any("pronostico_vigente_horario" in call.args[0] for call in spark.sql.call_args_list)
-    spark.table.assert_not_called()
+    assert all("pronostico_vigente_horario" not in call.args[0] for call in spark.table.call_args_list)
 
 
 def test_empty_batch_does_not_write():

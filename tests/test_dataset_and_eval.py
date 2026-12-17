@@ -117,9 +117,11 @@ def test_live_evaluation_and_ml_scripts_follow_entrega_04_06_contracts():
     assert 'if test_metrics["brier_score"] <' not in baseline_src
 
     roca_src = (ROOT / "src" / "clima_vm" / "ml" / "train_roca_v3.py").read_text(encoding="utf-8")
+    roca_features_src = (ROOT / "src" / "clima_vm" / "ml" / "roca_features.py").read_text(encoding="utf-8")
     assert "purged_three_way_split(" in roca_src
     assert "seasonal_block_groups(" in roca_src
-    assert "cape_max_next_3h" in roca_src
+    assert "engineer_features_roca_v3" in roca_src
+    assert "cape_max_next_3h" in roca_features_src
     assert "brier_climatology_ref(y_val, base_rate)" in roca_src
     assert "brier_climatology_ref(y_test, base_rate)" in roca_src
     assert 'if test_m["brier_score"] <' not in roca_src

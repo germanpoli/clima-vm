@@ -8,12 +8,22 @@ from unittest.mock import Mock
 
 import pytest
 
+from clima_vm import observability
 from clima_vm.bronze.historical import iem_metar_saor, open_meteo_historical
 from clima_vm.bronze.open_meteo import forecast
+from clima_vm.bronze.rem import reports as rem_reports
 from clima_vm.bronze.smn import radar, reports
 from clima_vm.environment import add_env_argument
 from clima_vm.gold import forecast_current, live_evaluation
-from clima_vm.silver import forecast_hourly, historical_storm_dataset, smn_acp, smn_observations
+from clima_vm.silver import (
+    forecast_hourly,
+    historical_storm_dataset,
+    regional_diagnostics,
+    rem_observations,
+    smn_acp,
+    smn_boletin_nacional,
+    smn_observations,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,11 +53,48 @@ def test_cli_requires_one_explicit_environment(args):
         (forecast.persist, ({},), {}),
         (radar.persist, ("id",), {}),
         (reports.persist, ("acp", "id"), {}),
+        (rem_reports.persist, ([],), {}),
+        (rem_reports.run, (), {}),
         (iem_metar_saor.run, (None, None), {}),
         (open_meteo_historical.run, (None, None), {}),
         (forecast_hourly.run, (), {}),
         (smn_acp.run, (), {}),
         (smn_observations.run, (), {}),
+        (smn_boletin_nacional.run, (), {}),
+        (regional_diagnostics.run, (), {}),
+        (regional_diagnostics.summarize_smn_bulletin, (), {}),
+        (regional_diagnostics.summarize_metar_vs_speci, (), {}),
+        (rem_observations.run, (), {}),
+        (observability.ensure_control_table, (), {}),
+        (
+            observability.filter_pending_inputs,
+            (None,),
+            {"id_col": "id", "sha_col": "sha", "transformer": "t", "transformer_version": "v1"},
+        ),
+        (
+            observability.record_processing_batch,
+            ([],),
+            {
+                "transformer": "t",
+                "transformer_version": "v1",
+                "attempt_id": "a1",
+                "started_at_utc": None,
+                "finished_at_utc": None,
+                "rows_produced": 0,
+                "status": "ok",
+            },
+        ),
+        (
+            observability.record_processing_failure,
+            ([],),
+            {
+                "transformer": "t",
+                "transformer_version": "v1",
+                "attempt_id": "a1",
+                "started_at_utc": None,
+                "exc": RuntimeError("x"),
+            },
+        ),
         (historical_storm_dataset.run, (), {}),
         (historical_storm_dataset.build_silver_open_meteo, (), {}),
         (historical_storm_dataset.build_silver_metar, (), {}),

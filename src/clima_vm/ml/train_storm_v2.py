@@ -41,7 +41,7 @@ from clima_vm.environment import Environment, add_env_argument
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
-EXPERIMENT_PATH = "/Users/yosoyelpoli@gmail.com/clima_vm/tormenta_prob_3h_baseline"
+EXPERIMENT_NAME = "tormenta_prob_3h_baseline"
 TARGET_COL = "y_tormenta_prox_3h"
 
 RAW_COLS = [
@@ -184,8 +184,9 @@ def run(*, env: Environment):
     env = Environment(env)
     dataset_table = env.table("gold", "dataset_tormentas_horario")
     model_name = env.model("tormenta_prob_3h")
-    experiment_path = env.experiment(EXPERIMENT_PATH)
     spark = SparkSession.builder.getOrCreate()
+    current_user = spark.sql("SELECT current_user()").first()[0]
+    experiment_path = env.experiment(f"/Users/{current_user}/clima_vm/{EXPERIMENT_NAME}")
     pdf = (
         spark.table(dataset_table)
         .select("hora_valida_utc", "hora_valida_local", "hora_del_dia", "mes", *RAW_COLS, TARGET_COL)

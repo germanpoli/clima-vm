@@ -15,6 +15,11 @@ NEW_EVAL_COLUMNS = (
     ("anticipacion_horas", "DOUBLE"),
     ("y_real_obs_tormenta", "INT"),
     ("brier_obs_ml", "DOUBLE"),
+    ("prob_roca_inicio_3h_ml", "DOUBLE"),
+    ("prob_roca_inicio_3h_pct", "DOUBLE"),
+    ("modelo_roca_version", "STRING"),
+    ("brier_obs_roca", "DOUBLE"),
+    ("brier_hora_roca", "DOUBLE"),
 )
 
 
@@ -30,6 +35,12 @@ def build_live_evaluation(spark, *, env: Environment):
     fc = spark.table(gold_emitted).where(
         (F.col("location_id") == "villa_mercedes_centro") & (F.col("emitida_at_utc") < F.col("hora_valida_utc"))
     )
+    if "prob_roca_inicio_3h_ml" not in fc.columns:
+        fc = fc.withColumn("prob_roca_inicio_3h_ml", F.lit(None).cast("double"))
+    if "prob_roca_inicio_3h_pct" not in fc.columns:
+        fc = fc.withColumn("prob_roca_inicio_3h_pct", F.lit(None).cast("double"))
+    if "modelo_roca_version" not in fc.columns:
+        fc = fc.withColumn("modelo_roca_version", F.lit(None).cast("string"))
     obs = spark.table(silver_smn_obs).select(
         F.date_trunc("hour", "hora_observacion_utc").alias("hora_valida_utc"),
         F.col("wigos_id").alias("obs_wigos_id"),
@@ -84,6 +95,9 @@ def build_live_evaluation(spark, *, env: Environment):
             "nivel_riesgo_tormenta",
             "prob_tormenta_3h_ml",
             "prob_tormenta_3h_pct",
+            "prob_roca_inicio_3h_ml",
+            "prob_roca_inicio_3h_pct",
+            "modelo_roca_version",
             "obs_wigos_id",
             "obs_estacion",
             "obs_tiempo_presente",
@@ -131,6 +145,20 @@ def build_live_evaluation(spark, *, env: Environment):
             F.when(
                 F.col("prob_tormenta_3h_ml").isNotNull(),
                 F.round(F.pow(F.col("prob_tormenta_3h_ml") - F.col("y_real_tormenta_o_acp"), 2), 4),
+            ),
+        )
+        .withColumn(
+            "brier_obs_roca",
+            F.when(
+                F.col("prob_roca_inicio_3h_ml").isNotNull() & F.col("y_real_obs_tormenta").isNotNull(),
+                F.round(F.pow(F.col("prob_roca_inicio_3h_ml") - F.col("y_real_obs_tormenta"), 2), 4),
+            ),
+        )
+        .withColumn(
+            "brier_hora_roca",
+            F.when(
+                F.col("prob_roca_inicio_3h_ml").isNotNull(),
+                F.round(F.pow(F.col("prob_roca_inicio_3h_ml") - F.col("y_real_tormenta_o_acp"), 2), 4),
             ),
         )
         .withColumn("evaluado_at_utc", F.current_timestamp())
