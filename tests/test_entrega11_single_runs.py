@@ -69,6 +69,8 @@ def _make_silver_run_rows(
     es_corrida_completa: bool = True,
     temp_base: float = 25.0,
     precip_base: float = 0.0,
+    precip_values: list[float | None] | None = None,
+    cape_values: list[float | None] | None = None,
     fetched_at_utc: datetime | None = None,
     null_temp_at: set[int] | None = None,
     null_precip_at: set[int] | None = None,
@@ -80,23 +82,29 @@ def _make_silver_run_rows(
     rows = []
     for idx, valid_utc in enumerate(valid_hours_utc):
         lead = int((valid_utc - run_init_utc).total_seconds() // 3600)
-        rows.append(
-            {
-                "run_capture_id": run_capture_id,
-                "location_id": location_id,
-                "model_id": model_id,
-                "run_init_utc": run_init_utc,
-                "effective_available_at_utc": effective_available_at_utc,
-                "availability_is_estimated": True,
-                "modo_origen": "retrospectivo_estimado",
-                "es_corrida_completa": es_corrida_completa,
-                "hora_valida_utc": valid_utc,
-                "lead_hours": lead,
-                "temperatura_c": None if idx in null_temp_at else temp_base + idx,
-                "precipitacion_mm": None if idx in null_precip_at else precip_base + 0.5 * idx,
-                "fetched_at_utc": fetched,
-            }
+        precip = (
+            None
+            if idx in null_precip_at
+            else (precip_values[idx] if precip_values is not None else precip_base + 0.5 * idx)
         )
+        row = {
+            "run_capture_id": run_capture_id,
+            "location_id": location_id,
+            "model_id": model_id,
+            "run_init_utc": run_init_utc,
+            "effective_available_at_utc": effective_available_at_utc,
+            "availability_is_estimated": True,
+            "modo_origen": "retrospectivo_estimado",
+            "es_corrida_completa": es_corrida_completa,
+            "hora_valida_utc": valid_utc,
+            "lead_hours": lead,
+            "temperatura_c": None if idx in null_temp_at else temp_base + idx,
+            "precipitacion_mm": precip,
+            "fetched_at_utc": fetched,
+        }
+        if cape_values is not None:
+            row["cape_j_kg"] = cape_values[idx]
+        rows.append(row)
     return rows
 
 
@@ -541,3 +549,202 @@ def test_writers_validate_env_before_any_spark_io(fn, args):
     with pytest.raises(ValueError, match="Environment"):
         fn(spark, *args, env="invalid")
     assert spark.mock_calls == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Consenso multi-modelo por corte (ECMWF + GFS + ICON)
+# ---------------------------------------------------------------------------
+
+
+def test_default_models_include_ecmwf_gfs_icon():
+    expected = ("ecmwf_ifs025", "gfs_global", "icon_global")
+    assert bronze_sr.DEFAULT_MODELS == expected
+    assert silver_sr.DEFAULT_CONSENSUS_MODELS == expected
+
+
+@pytest.mark.parametrize(
+    ("rain_by_model", "expected_n_rain", "expected_text"),
+    [
+        ({"ecmwf_ifs025": [0.5, 1.0, 0.5], "gfs_global": [0.0, 0.4, 0.6], "icon_global": [0.2, 0.0, 0.0]}, 3, "3 de 3 modelos"),
+        ({"ecmwf_ifs025": [0.5, 1.0, 0.5], "gfs_global": [0.0, 0.0, 0.0], "icon_global": [0.0, 0.3, 0.0]}, 2, "2 de 3 modelos"),
+        ({"ecmwf_ifs025": [0.0, 0.0, 0.0], "gfs_global": [0.0, 0.0, 0.0], "icon_global": [0.0, 0.5, 1.0]}, 1, "1 de 3 modelos"),
+    ],
+)
+def test_multimodel_consensus_counts_and_aggregates(rain_by_model, expected_n_rain, expected_text):
+    cutoff_utc = datetime(2026, 12, 12, 17, 0, tzinfo=UTC)
+    horizon = [
+        datetime(2026, 12, 12, 18, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 19, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 20, 0, tzinfo=UTC),
+    ]
+    capes = {
+        "ecmwf_ifs025": [200.0, 400.0, 600.0],
+        "gfs_global": [100.0, 200.0, 250.0],
+        "icon_global": [300.0, 350.0, 900.0],
+    }
+    rows = []
+    for model_id, precip_vals in rain_by_model.items():
+        rows.extend(
+            _make_silver_run_rows(
+                run_capture_id=f"{model_id}_06z",
+                model_id=model_id,
+                run_init_utc=datetime(2026, 12, 12, 6, 0, tzinfo=UTC),
+                effective_available_at_utc=datetime(2026, 12, 12, 12, 30, tzinfo=UTC),
+                valid_hours_utc=horizon,
+                temp_base=26.0,
+                precip_values=precip_vals,
+                cape_values=capes[model_id],
+            )
+        )
+
+    res = silver_sr.summarize_multimodel_consensus_for_cutoff(
+        pd.DataFrame(rows),
+        cutoff_utc=cutoff_utc,
+    )
+
+    assert res["n_modelos_solicitados"] == 3
+    assert res["n_modelos_disponibles"] == 3
+    assert res["models_available"] == ["ecmwf_ifs025", "gfs_global", "icon_global"]
+    assert res["models_missing"] == []
+    assert res["n_modelos_lluvia"] == expected_n_rain
+    assert res["consenso_lluvia_frac"] == pytest.approx(expected_n_rain / 3)
+    assert res["consenso_lluvia_texto"] == expected_text
+    assert res["n_modelos_convectivos"] == 2
+    assert res["consenso_convectivo_frac"] == pytest.approx(2 / 3)
+    assert res["cape_max_3h_mean_j_kg"] == pytest.approx((600.0 + 250.0 + 900.0) / 3)
+    assert res["cape_max_3h_spread_j_kg"] == pytest.approx(900.0 - 250.0)
+
+    sums = [sum(v) for v in rain_by_model.values()]
+    assert res["precip_sum_3h_mean_mm"] == pytest.approx(sum(sums) / 3)
+    assert res["precip_sum_3h_min_mm"] == pytest.approx(min(sums))
+    assert res["precip_sum_3h_max_mm"] == pytest.approx(max(sums))
+    assert res["precip_sum_3h_spread_mm"] == pytest.approx(max(sums) - min(sums))
+    assert set(res["per_model"].keys()) == {"ecmwf_ifs025", "gfs_global", "icon_global"}
+    assert res["per_model"]["ecmwf_ifs025"]["lead_hours_min"] == 12
+    assert res["per_model"]["ecmwf_ifs025"]["lead_hours_max"] == 14
+
+
+def test_multimodel_consensus_t21_individual_fallback_keeps_denominator_3():
+    cutoff_utc = datetime(2026, 12, 12, 17, 0, tzinfo=UTC)
+    horizon = [
+        datetime(2026, 12, 12, 18, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 19, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 20, 0, tzinfo=UTC),
+    ]
+    rows = (
+        _make_silver_run_rows(
+            run_capture_id="ecmwf_06z",
+            model_id="ecmwf_ifs025",
+            run_init_utc=datetime(2026, 12, 12, 6, 0, tzinfo=UTC),
+            effective_available_at_utc=datetime(2026, 12, 12, 12, 30, tzinfo=UTC),
+            valid_hours_utc=horizon,
+            precip_values=[0.5, 0.5, 0.5],
+            cape_values=[400.0, 500.0, 450.0],
+        )
+        + _make_silver_run_rows(
+            run_capture_id="gfs_06z_ok",
+            model_id="gfs_global",
+            run_init_utc=datetime(2026, 12, 12, 6, 0, tzinfo=UTC),
+            effective_available_at_utc=datetime(2026, 12, 12, 11, 0, tzinfo=UTC),
+            valid_hours_utc=horizon,
+            precip_values=[0.2, 0.3, 0.1],
+            cape_values=[350.0, 320.0, 310.0],
+        )
+        + _make_silver_run_rows(
+            run_capture_id="gfs_12z_incompleta",
+            model_id="gfs_global",
+            run_init_utc=datetime(2026, 12, 12, 12, 0, tzinfo=UTC),
+            effective_available_at_utc=datetime(2026, 12, 12, 17, 0, tzinfo=UTC),
+            valid_hours_utc=horizon,
+            es_corrida_completa=False,
+            null_temp_at={0, 1, 2},
+            null_precip_at={0, 1, 2},
+            cape_values=[None, None, None],
+        )
+        + _make_silver_run_rows(
+            run_capture_id="icon_12z_ok",
+            model_id="icon_global",
+            run_init_utc=datetime(2026, 12, 12, 12, 0, tzinfo=UTC),
+            effective_available_at_utc=datetime(2026, 12, 12, 16, 30, tzinfo=UTC),
+            valid_hours_utc=horizon,
+            precip_values=[0.0, 0.0, 0.0],
+            cape_values=[100.0, 150.0, 200.0],
+        )
+    )
+
+    res = silver_sr.summarize_multimodel_consensus_for_cutoff(
+        pd.DataFrame(rows),
+        cutoff_utc=cutoff_utc,
+    )
+
+    assert res["n_modelos_disponibles"] == 3
+    assert res["models_missing"] == []
+    assert res["consenso_lluvia_texto"] == "2 de 3 modelos"
+    assert res["per_model"]["gfs_global"]["run_init_utc"] == "2026-12-12T06:00:00+00:00"
+    assert res["per_model"]["icon_global"]["run_init_utc"] == "2026-12-12T12:00:00+00:00"
+    assert res["per_model"]["ecmwf_ifs025"]["run_init_utc"] == "2026-12-12T06:00:00+00:00"
+
+
+def test_multimodel_consensus_honest_denominator_when_model_missing():
+    cutoff_utc = datetime(2026, 12, 12, 11, 0, tzinfo=UTC)
+    horizon = [
+        datetime(2026, 12, 12, 12, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 13, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 14, 0, tzinfo=UTC),
+    ]
+    rows = (
+        _make_silver_run_rows(
+            run_capture_id="ecmwf_00z",
+            model_id="ecmwf_ifs025",
+            run_init_utc=datetime(2026, 12, 12, 0, 0, tzinfo=UTC),
+            effective_available_at_utc=datetime(2026, 12, 12, 6, 30, tzinfo=UTC),
+            valid_hours_utc=horizon,
+            precip_values=[0.4, 0.6, 0.0],
+            cape_values=[500.0, 600.0, 400.0],
+        )
+        + _make_silver_run_rows(
+            run_capture_id="gfs_06z",
+            model_id="gfs_global",
+            run_init_utc=datetime(2026, 12, 12, 6, 0, tzinfo=UTC),
+            effective_available_at_utc=datetime(2026, 12, 12, 11, 0, tzinfo=UTC),
+            valid_hours_utc=horizon,
+            precip_values=[0.0, 0.0, 0.0],
+            cape_values=[100.0, 120.0, 80.0],
+        )
+        # icon_global solo tiene corrida posterior al corte -> no admisible
+        + _make_silver_run_rows(
+            run_capture_id="icon_12z_future",
+            model_id="icon_global",
+            run_init_utc=datetime(2026, 12, 12, 12, 0, tzinfo=UTC),
+            effective_available_at_utc=datetime(2026, 12, 12, 16, 30, tzinfo=UTC),
+            valid_hours_utc=horizon,
+            precip_values=[5.0, 5.0, 5.0],
+            cape_values=[1200.0, 1300.0, 1400.0],
+        )
+    )
+
+    res = silver_sr.summarize_multimodel_consensus_for_cutoff(
+        pd.DataFrame(rows),
+        cutoff_utc=cutoff_utc,
+    )
+
+    assert res["n_modelos_solicitados"] == 3
+    assert res["n_modelos_disponibles"] == 2
+    assert res["models_available"] == ["ecmwf_ifs025", "gfs_global"]
+    assert res["models_missing"] == ["icon_global"]
+    assert res["n_modelos_lluvia"] == 1
+    assert res["consenso_lluvia_frac"] == pytest.approx(0.5)
+    assert res["consenso_lluvia_texto"] == "1 de 2 modelos"
+    assert "icon_global" not in res["per_model"]
+
+    # Sin ninguna cobertura admisible -> "sin cobertura"
+    res_empty = silver_sr.summarize_multimodel_consensus_for_cutoff(
+        pd.DataFrame(rows).iloc[0:0],
+        cutoff_utc=cutoff_utc,
+    )
+    assert res_empty["n_modelos_disponibles"] == 0
+    assert res_empty["models_missing"] == ["ecmwf_ifs025", "gfs_global", "icon_global"]
+    assert res_empty["consenso_lluvia_frac"] is None
+    assert res_empty["consenso_lluvia_texto"] == "sin cobertura"
+    assert res_empty["precip_sum_3h_mean_mm"] is None
+    assert res_empty["cape_max_3h_mean_j_kg"] is None

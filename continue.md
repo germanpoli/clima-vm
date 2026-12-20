@@ -1,5 +1,25 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 20 de diciembre de 2026, 13:28 ART (16:28 UTC) — Villa Mercedes.
+
+**Commit `1c1a84d` realizado (Entrega 10 en `dev`) y consenso multi-modelo `X de 3 modelos` (`ecmwf_ifs025` + `gfs_global` + `icon_global`) implementado y validado en `dev` sobre `2026-12-12`. `prod` permanece intacto.**
+- **Commit Entrega 10:** `1c1a84d` (*Entrega 10 (dev): hemeroteca y catálogo Gold de granizo correlacionado con SAOR (T35)*).
+- **Entrega 11 · Consenso multi-modelo (`ecmwf_ifs025` + `gfs_global` + `icon_global`) en `dev`:**
+  - [open_meteo_single_runs.py](src/clima_vm/bronze/historical/open_meteo_single_runs.py): `DEFAULT_MODELS` actualizado a `("ecmwf_ifs025", "gfs_global", "icon_global")` (default en `run(...)` y `--models`).
+  - [open_meteo_single_runs.py](src/clima_vm/silver/open_meteo_single_runs.py): nueva función pura `summarize_multimodel_consensus_for_cutoff(...)` con selección estricta T21 por modelo, fallback individual a la corrida anterior completa y denominador honesto (`models_missing` fuera del denominador).
+  - Corrida incremental de `icon_global` (`2026-12-12` `00Z`/`06Z`/`12Z`) en `dev`: Bronze `bronze.dev_open_meteo_single_runs_raw` `+3` artefactos (`9` totales: `3` ECMWF + `3` GFS [`1` `incompleta_archivo`] + `3` ICON) → Silver `silver.dev_open_meteo_corridas_horarias` (`entradas_pendientes=3`, `+144` filas completas; `432` totales: `384` completas + `48` incompletas).
+  - Consenso real `2026-12-12` en `dev` (horizonte `3h`, umbral lluvia `> 0.1 mm`, CAPE `>= 300 J/kg`):
+
+| Corte UTC (ART) | Corridas elegidas (T21) | Consenso lluvia | Lluvia 3h media (spread) | Consenso convectivo | CAPE máx 3h media (spread) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `11:00Z` (`08:00`) | `ECMWF 00Z`, `GFS 06Z`, `ICON 06Z` | `2 de 3 modelos` | `3.94 mm` (`7.43 mm`) | `1/3` | `413 J/kg` (`610`) |
+| `14:00Z` (`11:00`) | `ECMWF 06Z`, `GFS 06Z`, `ICON 06Z` | `2 de 3 modelos` | `3.31 mm` (`9.73 mm`) | `3/3` | `1050 J/kg` (`330`) |
+| `16:00Z` (`13:00`) | `ECMWF 06Z`, `GFS 06Z`, `ICON 06Z` | `3 de 3 modelos` | `1.68 mm` (`3.83 mm`) | `3/3` | `1167 J/kg` (`160`) |
+| `17:00Z` (`14:00`) | `ECMWF 06Z`, `GFS 06Z`*, `ICON 12Z` | `2 de 3 modelos` | `0.82 mm` (`1.96 mm`) | `3/3` | `1297 J/kg` (`260`) |
+
+  *(\*`gfs_global 12Z` incompleta en archivo cae por T21 a `06Z` manteniendo denominador `3`.)*
+  - Aislamiento `prod` confirmado vía `information_schema.tables` (`0` tablas nuevas sin prefijo `dev_`). Suite local **`174/174` tests en verde** y Ruff limpio.
+
 Actualizado el 20 de diciembre de 2026, 13:18 ART (16:18 UTC) — Villa Mercedes.
 
 **Commit `34dced9` realizado (Entregas 11 y 13 en `dev`), Entrega 10 (Catálogo / Hemeroteca de Granizo) implementada y validada en `dev` (con fix UTC en Databricks Connect) y relevamiento en vivo de `piedralibre.com.ar` completado. `prod` permanece intacto.**

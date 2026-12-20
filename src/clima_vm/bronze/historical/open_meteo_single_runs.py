@@ -27,7 +27,7 @@ DEFAULT_AVAILABILITY_LAG_HOURS: dict[str, float] = {
     "icon_global": 4.5,
 }
 DEFAULT_FALLBACK_LAG_HOURS = 6.0
-DEFAULT_MODELS = ("ecmwf_ifs025", "gfs_global")
+DEFAULT_MODELS = ("ecmwf_ifs025", "gfs_global", "icon_global")
 DEFAULT_RUN_INITS_UTC = (
     datetime(2026, 12, 12, 0, 0, tzinfo=UTC),
     datetime(2026, 12, 12, 6, 0, tzinfo=UTC),
@@ -383,7 +383,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--models",
         nargs="+",
-        default=list(DEFAULT_MODELS),
+        default=[",".join(DEFAULT_MODELS)],
         help="Modelos de Open-Meteo Single Runs (separados por espacio o coma).",
     )
     parser.add_argument(
