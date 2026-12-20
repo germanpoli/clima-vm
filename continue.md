@@ -1,5 +1,25 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 20 de diciembre de 2026, 13:18 ART (16:18 UTC) — Villa Mercedes.
+
+**Commit `34dced9` realizado (Entregas 11 y 13 en `dev`), Entrega 10 (Catálogo / Hemeroteca de Granizo) implementada y validada en `dev` (con fix UTC en Databricks Connect) y relevamiento en vivo de `piedralibre.com.ar` completado. `prod` permanece intacto.**
+- **Commit previo:** `34dced9` (*Entregas 11 y 13 (dev): Single Runs con corte T21, ROCA Lluvia 3h y paquete estático local*).
+- **Entrega 10 · Catálogo / Hemeroteca de Granizo (`dev`):**
+  - Nuevos archivos: [hemeroteca_granizo_semilla.json](fixtures/hemeroteca_granizo_semilla.json) (`9` referencias curadas con URLs exactas de `auditoría_astra.md` §18.2, sin cuerpos de nota ni datos personales), [hail_hemeroteca.py](src/clima_vm/bronze/historical/hail_hemeroteca.py), [hail_reports.py](src/clima_vm/silver/hail_reports.py), [hail_catalog.py](src/clima_vm/gold/hail_catalog.py) y [test_entrega10_granizo.py](tests/test_entrega10_granizo.py) (`T35`).
+  - Fix UTC detectado al verificar filas reales: en Databricks Connect desde Windows (`UTC-3`), `.collect()` sobre columnas `TIMESTAMP` devuelve `datetime` naive en hora local (`-3 h`). Se corrigió en [hail_catalog.py](src/clima_vm/gold/hail_catalog.py) formateando las columnas UTC como ISO-8601 (`yyyy-MM-dd'T'HH:mm:ss'Z'`) antes de `.collect()`.
+  - Resultados reales en `dev`:
+    - `bronze.dev_granizo_hemeroteca_raw`: `1` artefacto (`v1_2026_12_20`, `9` entradas).
+    - `silver.dev_granizo_reportes`: `8` reportes únicos (`canonical_url` deduplicó el espejo `/amp/` de El Chorrillero `12/12`); segunda corrida incremental: **`entradas_pendientes: 0, filas_reprocesadas: 0`**.
+    - `gold.dev_eventos_granizo` (**`10` episodios**: `8` en `area_villa_mercedes`, `2` fuera —`justo_daract` y `naschel` con `incluye_area_villa_mercedes=false`—; `12` evidencias):
+      - **2 eventos instrumentales adicionales descubiertos en `SAOR`:** `2025-11-28 21:00Z` y `2025-11-30 04:00Z` (`villa_reynolds`, `corroborado_instrumental`).
+      - **`2026-12-12` (`490f9b99589842c1`):** cruzó `SAOR SPECI 16:30Z TSRAGR`, `SAOR METAR 17:00Z +TSRAGR` y `El Chorrillero` `19:30–20:30Z` (`16:30–17:30 ART`), `corroborado_instrumental`, `n_fuentes_independientes_obs=2`, `n_referencias_totales=3`, `n_replicas_detectadas=1`. *(Nota: `tiene_acp_granizo=false` en `dev` porque `dev_smn_acp` no capturó el `ACP 4861`, que reside en `prod`.)*
+      - **`2014-01-21` y `2015-01-08`:** separados como `danos_sin_confirmar_piedra` / `no_corroborado_solo_danos` (`diametro_mm_reportado=null`).
+    - `gold.dev_cobertura_verificacion_granizo`: `6` zonas auditadas (`10.992` h METAR en `villa_reynolds`), todas con **`apto_calibrar_probabilidad_barrial=false`** hasta contar con red de negativos verificables en superficie.
+  - Aislamiento `prod` confirmado vía `information_schema.tables`: solo existen tablas `dev_` nuevas. Suite local **`168/168` tests en verde** y Ruff limpio.
+- **Aprendizajes clave de `piedralibre.com.ar` (relevamiento en vivo, solo lectura):**
+  - Stack público USD 0 alineado con nuestra hoja de ruta: 3 modelos vía Open-Meteo (`GFS`, `ECMWF`, `ICON` con consenso `"X de 3 modelos"`), rayos **`GOES-19 GLM`** (`noaa-goes`, salto `>= 8` rayos/5 min y `> +50 %`), IR de topes nubosos **`GOES-19` vía NASA GIBS** (`< -40 °C`), alertas SMN, radar SMN/RainViewer (`> 55 dBZ`) y **CAPE (`>= 300`) + isoterma `0 °C` (`< 3.500 m` favorece piedra chica, `> 4.500 m` derrite)**.
+  - Diseño anti-falsos positivos para futura fase ciudadana: 4 tamaños cotidianos (*garbanzo ~1 cm, nuez ~2,5 cm, golf ~4 cm, tenis ≥6 cm*), corroboración `>= 2` vecinos o respaldo de rayos/satélite, control/borrado EXIF + hash de imagen de 16 caracteres y redondeo `~1 km`. No publica métricas estadísticas (Brier/PR-AUC/falsas alarmas), donde `CLIMA VM` mantiene ventaja diferencial gracias a `SAOR METAR+SPECI`, `REM 42/60/88`, `RMA16` (~9 km) y emisiones inmutables.
+
 Actualizado el 20 de diciembre de 2026, 13:02 ART (16:02 UTC) — Villa Mercedes.
 
 **Chequeo operativo de `prod` (17/12 → 20/12, solo lectura) en verde; Entregas 11 (`Single Runs`) y 13 (`ROCA Lluvia` + Experimento del Paraguas + paquete público local) implementadas y validadas en `dev`. `prod` permanece sin cambios de Entregas 11/13 pendiente de revisión y autorización de Germán.**

@@ -9,14 +9,20 @@ from unittest.mock import Mock
 import pytest
 
 from clima_vm import observability
-from clima_vm.bronze.historical import iem_metar_saor, open_meteo_historical, open_meteo_single_runs
+from clima_vm.bronze.historical import (
+    hail_hemeroteca,
+    iem_metar_saor,
+    open_meteo_historical,
+    open_meteo_single_runs,
+)
 from clima_vm.bronze.open_meteo import forecast
 from clima_vm.bronze.rem import reports as rem_reports
 from clima_vm.bronze.smn import radar, reports
 from clima_vm.environment import add_env_argument
-from clima_vm.gold import forecast_current, live_evaluation, rain_dataset
+from clima_vm.gold import forecast_current, hail_catalog, live_evaluation, rain_dataset
 from clima_vm.silver import (
     forecast_hourly,
+    hail_reports,
     historical_storm_dataset,
     regional_diagnostics,
     rem_observations,
@@ -60,6 +66,10 @@ def test_cli_requires_one_explicit_environment(args):
         (open_meteo_historical.run, (None, None), {}),
         (open_meteo_single_runs.persist, ([],), {}),
         (open_meteo_single_runs.run, (), {}),
+        (hail_hemeroteca.persist, ({},), {}),
+        (hail_hemeroteca.run, (), {}),
+        (hail_reports.run, (), {}),
+        (hail_catalog.run, (), {}),
         (silver_single_runs.run, (), {}),
         (forecast_hourly.run, (), {}),
         (rain_dataset.build_gold_rain_dataset, (), {}),
