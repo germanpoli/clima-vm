@@ -1,0 +1,26 @@
+# Entrenamiento manual (serverless) del experimento Roca Vertical (E7: isoterma 0 °C, cizalladura y gradiente 700–500 hPa).
+resources:
+  jobs:
+    clima_vm_train_roca_vertical:
+      name: "[${bundle.target}] Clima VM · Roca Vertical (E7)"
+      description: Entrena y compara Roca Vertical (44 features) frente a Roca v3.2 (31 features) registrando el mejor E7 como @challenger.
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        pipeline: roca_vertical
+      tasks:
+        - task_key: train_roca_vertical
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.ml.train_roca_vertical
+              - --env
+              - "${bundle.target}"
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

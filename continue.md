@@ -1,5 +1,21 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 20 de diciembre de 2026, 15:55 ART (18:55 UTC) — Villa Mercedes.
+
+**Entrega 16 · Perfil Vertical (`isoterma 0 °C`, cizalladura profunda y gradiente 700–500 hPa) implementada y validada en `dev`; `prod` permanece 100 % intacto.**
+- **Nuevos artefactos:** [vertical_profile.py](src/clima_vm/ml/vertical_profile.py) (`100 %` puro `math`/`numpy`/`pandas`, `FEATURE_COLS_ROCA_V3` intacto en `31` features, `FEATURE_COLS_ROCA_V3_VERTICAL` en `44`), [open_meteo_vertical.py](src/clima_vm/bronze/historical/open_meteo_vertical.py), [open_meteo_vertical.py](src/clima_vm/silver/open_meteo_vertical.py), [train_roca_vertical.py](src/clima_vm/ml/train_roca_vertical.py), [clima_vm_train_roca_vertical.job.yml](resources/clima_vm_train_roca_vertical.job.yml) y [test_entrega16_vertical_profile.py](tests/test_entrega16_vertical_profile.py).
+- **Ingesta y normalización en `dev` (`2025-09-01` → `2026-12-16`):**
+  - Bronze `bronze.dev_open_meteo_vertical_historical_raw`: **`6` chunks** (`14` variables horarias de perfil vertical + superficie).
+  - Silver `silver.dev_open_meteo_perfil_vertical_horario`: **`11.328` filas** (`2025-09-01 00:00Z` → `2026-12-16 23:00Z`, `elevacion_grilla_m = 515.0 m`, **`0` nulos** en las 17 columnas numéricas); segunda corrida incremental confirmó **`entradas_pendientes: 0, filas_reprocesadas: 0`**.
+- **Experimento E7 (`44f`) vs E3 (`31f`) en serverless `dev` (`run 910404661671546`, `TERMINATED / SUCCESS`, `4m58s`):**
+  - Cruce exacto con `gold.dev_dataset_tormentas_horario`: `11.232` filas (`10.466` elegibles `y_inicio_tormenta_3h`; split `7.326` train / `1.567` val / `1.567` test con purga `3 h` y calibración OOF semanal `GroupKFold(5)`).
+  - Ganador E7 seleccionado en `val`: **`e7_vertical_extratrees_oof_44f`**, registrado como **`clima_vm.gold.dev_roca_tormentas_vertical_3h` v1 (`@challenger`)**:
+    - `val`: Brier `0.01273` (`BSS +4.50 %`) vs E3 `0.01222` (`+8.33 %`) en bloque seco.
+    - `test` (tasa observada `5.81 %`, climatología `0.05589`): **`e7_vertical_extratrees_oof_44f`** superó a E3 en **Brier `0.04738` (`BSS +15.23 %` vs `0.04818` / `+13.79 %`)**, **ROC-AUC `0.8988` vs `0.8811`**, **PR-AUC `0.3643` vs `0.3084`** y **F1@0.30 `0.1913` vs `0.1132`** (`Precision 45.8 %`). `e7_vertical_hgb_reg_oof_44f` también mejoró Brier (`0.04772`, `+14.62 %`), Log Loss (`0.1685` vs `0.1717`) y ECE (`0.0249` vs `0.0255`).
+  - Top 15 features en `val` (`permutation_importance`, `average_precision`): **`gradiente_700_500_max_next_3h`** ingresó en el puesto **#13** (`0.00119`).
+  - Diagnóstico físico descriptivo sobre horas observadas en `SAOR`: `sin_tormenta` (`n=10.655`, cizalladura 10m–500hPa mediana `16.81 m/s`, CAPE `0 J/kg`, isoterma 0 °C AGL `3.345 m`), `ts_sin_granizo` (`n=267`, cizalladura `16.24 m/s`, CAPE `560 J/kg`, isoterma `3.535 m`, gradiente `6.75 °C/km`) y **`granizo_saor` (`n=3`, cizalladura mediana `26.86 m/s` / media `25.93 m/s`, CAPE mediana `950 J/kg`, isoterma AGL `3.925 m`, gradiente `6.51 °C/km`)**.
+- **Verificación local y aislamiento:** **`179/179` tests en verde**, Ruff limpio, `databricks bundle validate --strict` OK en `dev` y `prod`, desplegado solo en `dev`, y `information_schema.tables` confirmó que solo existen tablas `dev_` nuevas (`prod` intacto).
+
 Actualizado el 20 de diciembre de 2026, 13:28 ART (16:28 UTC) — Villa Mercedes.
 
 **Commit `1c1a84d` realizado (Entrega 10 en `dev`) y consenso multi-modelo `X de 3 modelos` (`ecmwf_ifs025` + `gfs_global` + `icon_global`) implementado y validado en `dev` sobre `2026-12-12`. `prod` permanece intacto.**
