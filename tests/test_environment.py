@@ -9,12 +9,12 @@ from unittest.mock import Mock
 import pytest
 
 from clima_vm import observability
-from clima_vm.bronze.historical import iem_metar_saor, open_meteo_historical
+from clima_vm.bronze.historical import iem_metar_saor, open_meteo_historical, open_meteo_single_runs
 from clima_vm.bronze.open_meteo import forecast
 from clima_vm.bronze.rem import reports as rem_reports
 from clima_vm.bronze.smn import radar, reports
 from clima_vm.environment import add_env_argument
-from clima_vm.gold import forecast_current, live_evaluation
+from clima_vm.gold import forecast_current, live_evaluation, rain_dataset
 from clima_vm.silver import (
     forecast_hourly,
     historical_storm_dataset,
@@ -24,6 +24,7 @@ from clima_vm.silver import (
     smn_boletin_nacional,
     smn_observations,
 )
+from clima_vm.silver import open_meteo_single_runs as silver_single_runs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,7 +58,12 @@ def test_cli_requires_one_explicit_environment(args):
         (rem_reports.run, (), {}),
         (iem_metar_saor.run, (None, None), {}),
         (open_meteo_historical.run, (None, None), {}),
+        (open_meteo_single_runs.persist, ([],), {}),
+        (open_meteo_single_runs.run, (), {}),
+        (silver_single_runs.run, (), {}),
         (forecast_hourly.run, (), {}),
+        (rain_dataset.build_gold_rain_dataset, (), {}),
+        (rain_dataset.run, (), {}),
         (smn_acp.run, (), {}),
         (smn_observations.run, (), {}),
         (smn_boletin_nacional.run, (), {}),

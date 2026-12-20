@@ -1,0 +1,26 @@
+# Entrenamiento manual (serverless) de ROCA Lluvia (3h) y Experimento del Paraguas en MLflow + Unity Catalog.
+resources:
+  jobs:
+    clima_vm_train_roca_lluvia:
+      name: "[${bundle.target}] Clima VM · ROCA Lluvia (3h)"
+      description: Entrena y compara modelos probabilísticos de inicio de lluvia en 3h (ablaciones E2/E3/E5) con evaluación del Experimento del Paraguas, registrando el ganador operativo E3 como roca_lluvia_3h (@challenger).
+      performance_target: STANDARD
+      max_concurrent_runs: 1
+      tags:
+        aidevkit_project: ai-dev-kit
+        project: clima_vm
+        pipeline: roca_lluvia
+      tasks:
+        - task_key: train_roca_lluvia
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/run_job.py
+            parameters:
+              - "${workspace.file_path}/src"
+              - clima_vm.ml.train_roca_lluvia
+              - --env
+              - "${bundle.target}"
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"

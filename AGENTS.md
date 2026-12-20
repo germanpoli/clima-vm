@@ -11,4 +11,5 @@ Construir una plataforma meteorológica para Villa Mercedes que permita analizar
 - No inventar datos ni resultados. Validar cambios y documentar errores o limitaciones.
 - No exponer credenciales ni modificar recursos de otros proyectos.
 - No desplegar recursos ni avanzar de etapa sin autorización del usuario.
+- Se autoriza recomendar, cuando sea necesario, añadir tecnologías complementarias gratuitas o con licencia libre (como Apache Airflow o dbt, entre otras), siempre que aporten valor real al potencial del proyecto y al aprendizaje, sin caer en sobreingeniería ni incorporar herramientas redundantes o que choquen entre sí.
 - Leer `CONTINUE.md` al iniciar cada sesión y actualizarlo después de cambios relevantes.

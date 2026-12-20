@@ -263,6 +263,22 @@ def default_date_window() -> tuple[date, date]:
     return today_local - timedelta(days=1), today_local
 
 
+def iter_date_chunks(start: date, end: date, chunk_days: int = 90) -> list[tuple[date, date]]:
+    """Divide un rango de fechas inclusivo [start, end] en tramos inclusivos de hasta chunk_days días."""
+    if chunk_days < 1:
+        raise ValueError(f"chunk_days debe ser >= 1, recibido: {chunk_days}")
+    if start > end:
+        raise ValueError(f"Rango de fechas inválido: {start} > {end}")
+    chunks: list[tuple[date, date]] = []
+    cur = start
+    step = timedelta(days=chunk_days - 1)
+    while cur <= end:
+        chunk_end = min(cur + step, end)
+        chunks.append((cur, chunk_end))
+        cur = chunk_end + timedelta(days=1)
+    return chunks
+
+
 def run(
     spark,
     *,
@@ -270,18 +286,18 @@ def run(
     station_ids: list[int] | None = None,
     start_date: date | None = None,
     end_date: date | None = None,
+    chunk_days: int = 90,
 ) -> None:
     env = Environment(env)
     default_start, default_end = default_date_window()
     s_date = start_date or default_start
     e_date = end_date or default_end
-    if s_date > e_date:
-        raise ValueError(f"Rango de fechas inválido: {s_date} > {e_date}")
+    chunks = iter_date_chunks(s_date, e_date, chunk_days)
     ids = list(REM_STATIONS) if station_ids is None else station_ids
     for sid in ids:
         if sid not in REM_STATIONS:
             raise ValueError(f"Estación REM no soportada: {sid}")
-    records = [fetch_station_record(sid, s_date, e_date) for sid in ids]
+    records = [fetch_station_record(sid, s_chunk, e_chunk) for sid in ids for s_chunk, e_chunk in chunks]
     persist(spark, records, env=env)
 
 
@@ -291,6 +307,7 @@ if __name__ == "__main__":
     parser.add_argument("--stations", default="42,60,88", help="IDs REM separados por coma (ej. 42,60,88)")
     parser.add_argument("--start-date", type=date.fromisoformat, default=None)
     parser.add_argument("--end-date", type=date.fromisoformat, default=None)
+    parser.add_argument("--chunk-days", type=int, default=90, help="Tamaño máximo en días por descarga REM")
     parser.add_argument("--profile", default="DEFAULT")
     args = parser.parse_args()
     station_list = parse_station_ids(args.stations)
@@ -310,6 +327,7 @@ if __name__ == "__main__":
             station_ids=station_list,
             start_date=args.start_date,
             end_date=args.end_date,
+            chunk_days=args.chunk_days,
         )
     finally:
         if not in_job:

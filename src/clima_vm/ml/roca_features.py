@@ -68,6 +68,69 @@ FEATURE_COLS_ROCA_V3 = [
     "mes_cos",
 ]
 
+FEATURE_COLS_ROCA_LLUVIA_BASE = [
+    # Precipitación y estructura nubosa en t (pronóstico Open-Meteo, sin trayectoria futura)
+    "precipitacion_mm",
+    "lluvia_estratiforme_mm",
+    "chaparrones_convectivos_mm",
+    "showers_acum_6h",
+    "ratio_convectivo",
+    "nubosidad_baja_pct",
+    "nubosidad_media_pct",
+    "nubosidad_alta_pct",
+    "nubosidad_total_pct",
+    "codigo_tiempo_wmo",
+    # Humedad, presión y termodinámica en t
+    "humedad_relativa_pct",
+    "punto_rocio_c",
+    "delta_punto_rocio_3h",
+    "depresion_punto_rocio_c",
+    "vpd_kpa",
+    "presion_nivel_mar_hpa",
+    "delta_presion_1h",
+    "delta_presion_3h",
+    "temperatura_c",
+    "delta_temp_1h",
+    "viento_kmh",
+    "rafaga_kmh",
+    # Convección en t
+    "lifted_index_c",
+    "lifted_index_min_6h",
+    "cape_j_kg",
+    "cape_max_6h",
+    "cin_abs",
+    # Ciclo diario y estacional
+    "hora_sin",
+    "hora_cos",
+    "mes_sin",
+    "mes_cos",
+]
+
+FEATURE_COLS_ROCA_LLUVIA = [
+    *FEATURE_COLS_ROCA_LLUVIA_BASE,
+    # Trayectoria futura prevista en (t, t+3h] (pronóstico Open-Meteo puro, sin observaciones futuras)
+    "precip_sum_next_3h",
+    "precip_max_next_3h",
+    "rain_strat_sum_next_3h",
+    "showers_sum_next_3h",
+    "rain_onset_step_forecast",
+    "convective_fraction_next_3h",
+    "cape_max_next_3h",
+    "cin_abs_min_next_3h",
+    "lifted_index_min_next_3h",
+    "gust_max_next_3h",
+    "pressure_drop_next_3h",
+    "wmo_max_next_3h",
+    "cloud_high_growth_next_3h",
+    "cloud_low_growth_next_3h",
+]
+
+FEATURE_COLS_ROCA_LLUVIA_PLUS_RAD = [
+    *FEATURE_COLS_ROCA_LLUVIA,
+    "obs_radiacion_wm2",
+    "indice_claridad_rem",
+]
+
 
 def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
     """Construye las 31 features de Roca v3.2 sobre grilla horaria UTC continua."""
@@ -129,6 +192,26 @@ def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
     out["precip_sum_next_3h"] = (
         out["precipitacion_mm"].shift(-1) + out["precipitacion_mm"].shift(-2) + out["precipitacion_mm"].shift(-3)
     )
+    p1 = out["precipitacion_mm"].shift(-1)
+    p2 = out["precipitacion_mm"].shift(-2)
+    p3 = out["precipitacion_mm"].shift(-3)
+    out["precip_max_next_3h"] = pd.concat([p1, p2, p3], axis=1).max(axis=1)
+    out["rain_strat_sum_next_3h"] = (
+        out["lluvia_estratiforme_mm"].shift(-1)
+        + out["lluvia_estratiforme_mm"].shift(-2)
+        + out["lluvia_estratiforme_mm"].shift(-3)
+    )
+    out["rain_onset_step_forecast"] = np.select(
+        [
+            p1 > 0.1,
+            (p1 <= 0.1) & (p2 > 0.1),
+            (p1 <= 0.1) & (p2 <= 0.1) & (p3 > 0.1),
+            (p1 <= 0.1) & (p2 <= 0.1) & (p3 <= 0.1),
+        ],
+        [1.0, 2.0, 3.0, 4.0],
+        default=np.nan,
+    )
+    out["convective_fraction_next_3h"] = out["showers_sum_next_3h"] / (out["precip_sum_next_3h"] + 0.1)
     out["gust_max_next_3h"] = pd.concat(
         [out["rafaga_kmh"].shift(-1), out["rafaga_kmh"].shift(-2), out["rafaga_kmh"].shift(-3)], axis=1
     ).max(axis=1)
@@ -139,6 +222,7 @@ def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
         axis=1,
     ).max(axis=1)
     out["cloud_high_growth_next_3h"] = out["nubosidad_alta_pct"].shift(-3) - out["nubosidad_alta_pct"]
+    out["cloud_low_growth_next_3h"] = out["nubosidad_baja_pct"].shift(-3) - out["nubosidad_baja_pct"]
 
     # Piscina fría (cold pool): ráfagas fuertes acompañadas de caída térmica
     out["rafaga_max_3h"] = out["rafaga_kmh"].rolling(4, min_periods=1).max()
@@ -156,4 +240,15 @@ def engineer_features_roca_v3(df: pd.DataFrame) -> pd.DataFrame:
 
     for col in FEATURE_COLS_ROCA_V3:
         out[col] = out[col].astype("float64")
+    return out
+
+
+def engineer_features_roca_lluvia(df: pd.DataFrame) -> pd.DataFrame:
+    """Construye las features operativas de ROCA Lluvia (3h) asegurando tipo float64."""
+    out = engineer_features_roca_v3(df)
+    for col in FEATURE_COLS_ROCA_LLUVIA:
+        out[col] = out[col].astype("float64")
+    for extra in ("obs_radiacion_wm2", "indice_claridad_rem"):
+        if extra in out.columns:
+            out[extra] = pd.to_numeric(out[extra], errors="coerce").astype("float64")
     return out

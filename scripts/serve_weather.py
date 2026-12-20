@@ -16,6 +16,7 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.sql import Disposition, Format, StatementState
 
 from clima_vm.environment import Environment, add_env_argument
+from clima_vm.gold.public_package import StaticPackageDataSource, export_public_package_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
@@ -379,13 +380,44 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--profile", default="DEFAULT")
     parser.add_argument("--warehouse-id", default=None)
+    parser.add_argument(
+        "--export-static",
+        type=Path,
+        default=None,
+        help="Exporta un paquete público atómico en el directorio indicado y termina sin levantar HTTP.",
+    )
+    parser.add_argument(
+        "--static-dir",
+        type=Path,
+        default=None,
+        help="Sirve la web local leyendo un paquete público estático sin consultar Databricks.",
+    )
     args = parser.parse_args()
 
-    datasource = GoldDataSource(profile=args.profile, warehouse_id=args.warehouse_id, env=args.env)
-    print(f"Conectado a Databricks ({datasource.warehouse_name}) · tabla {datasource.gold_table}", flush=True)
-    # Precarga inicial para que la primera apertura en el navegador sea instantánea.
-    initial = datasource.get_payload(force_refresh=True)
-    print(f"Cargadas {initial['source']['row_count']} filas desde Gold.", flush=True)
+    if args.export_static is not None and args.static_dir is not None:
+        parser.error("No se puede combinar --export-static con --static-dir.")
+
+    if args.export_static is not None:
+        datasource = GoldDataSource(profile=args.profile, warehouse_id=args.warehouse_id, env=args.env)
+        raw_payload = datasource.get_payload(force_refresh=True)
+        manifest = export_public_package_atomic(raw_payload, args.export_static)
+        print(json.dumps(manifest, ensure_ascii=False, indent=2), flush=True)
+        return
+
+    if args.static_dir is not None:
+        datasource = StaticPackageDataSource(args.static_dir)
+        initial = datasource.get_payload(force_refresh=True)
+        print(
+            f"Modo estático local ({args.static_dir}) · publicación {initial['publication_id']} · "
+            f"{initial['source']['row_count']} filas.",
+            flush=True,
+        )
+    else:
+        datasource = GoldDataSource(profile=args.profile, warehouse_id=args.warehouse_id, env=args.env)
+        print(f"Conectado a Databricks ({datasource.warehouse_name}) · tabla {datasource.gold_table}", flush=True)
+        # Precarga inicial para que la primera apertura en el navegador sea instantánea.
+        initial = datasource.get_payload(force_refresh=True)
+        print(f"Cargadas {initial['source']['row_count']} filas desde Gold.", flush=True)
 
     Handler.datasource = datasource
     handler = partial(Handler, directory=str(WEB))
