@@ -81,6 +81,7 @@ let kind = "probml";
 let viewMode = localStorage.getItem("clima_vm_mode") === "tecnico" ? "tecnico" : "vecino";
 let stormMap = null;
 let mapLayerGroup = null;
+let radarTileLayer = null;
 let zoneMarkers = {};
 
 const n = (v) => (Number.isFinite(v) ? fmt.format(v) : "—");
@@ -204,8 +205,144 @@ function computeDailyRain(day, rows) {
   return { totalMm, coveredHours: matching.length };
 }
 
+function primaryStormPct(r) {
+  if (Number.isFinite(r?.prob_roca_inicio_3h_pct)) return r.prob_roca_inicio_3h_pct;
+  if (Number.isFinite(r?.prob_tormenta_3h_pct)) return r.prob_tormenta_3h_pct;
+  return null;
+}
+
+function renderOutlook6h(outlook) {
+  const card = $("outlook6hCard");
+  if (!card) return;
+  if (!outlook) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  $("outlook6hHeadline").textContent = outlook.headline || "Resumen para las próximas 6 horas";
+
+  // 1) Tormenta
+  const storm = outlook.storm || {};
+  const stormLevel = storm.level === "alto" ? "alto" : storm.level === "moderado" ? "moderado" : "bajo";
+  $("outlookStormPill").className = `pill-sm risk-${stormLevel}`;
+  $("outlookStormPill").textContent = storm.level === "sin_datos" ? "Sin datos" : stormLevel;
+  $("outlookStormValue").textContent = Number.isFinite(storm.prob_pct) ? `${n(storm.prob_pct)} %` : "—";
+  $("outlookStormNote").textContent = Number.isFinite(storm.prob_pct)
+    ? `Mayor chance cerca de las ${storm.peak_hour_local || "—"} h.`
+    : "Sin datos de tormenta para las próximas 6 h.";
+
+  // 2) Lluvia / Paraguas
+  const rain = outlook.rain || {};
+  const rainLevel = rain.level === "alto" ? "alto" : rain.level === "moderado" ? "moderado" : "bajo";
+  $("outlookRainPill").className = `pill-sm risk-${rainLevel}`;
+  $("outlookRainPill").textContent = rainLevel;
+  $("outlookRainValue").textContent = Number.isFinite(rain.prob_max_pct)
+    ? `${nInt(rain.prob_max_pct)} %${Number.isFinite(rain.total_mm) ? ` · ${n(rain.total_mm)} mm` : ""}`
+    : "—";
+  $("outlookRainNote").textContent = rain.advice || "Revisá la evolución horaria.";
+
+  // 3) Granizo (en lenguaje cotidiano para Modo Simple; detalle técnico solo en Modo Técnico)
+  const hail = outlook.hail || {};
+  const hailClass =
+    hail.level === "aviso_oficial" || hail.level === "alto"
+      ? "alto"
+      : hail.level === "moderado"
+        ? "moderado"
+        : "bajo";
+  $("outlookHailPill").className = `pill-sm risk-${hailClass}`;
+  $("outlookHailPill").textContent = hail.level === "aviso_oficial" ? "Aviso SMN" : hailClass;
+  $("outlookHailValue").textContent = hail.label || "Condiciones bajas";
+  const plainList = Array.isArray(hail.plain_reasons) ? hail.plain_reasons.slice(0, 2) : [];
+  const plainExtra = plainList.length ? ` Por ${plainList.join(" y ")}.` : "";
+  $("outlookHailNote").textContent = `${hail.summary || ""}${plainExtra}`;
+
+  // Consenso X de 3 modelos (en lenguaje simple en el badge; detalle ECMWF/GFS/ICON solo en Modo Técnico)
+  const cons = outlook.consensus || {};
+  const badge = $("outlook6hConsensusBadge");
+  if (cons.status === "ok" && cons.models_available > 0) {
+    const convCount = cons.convective_agree_count ?? 0;
+    const rainCount = cons.rain_agree_count ?? 0;
+    const total = cons.models_available;
+    if (convCount === total && rainCount === total) {
+      badge.textContent = `Los ${total} pronósticos coinciden en tormenta y lluvia`;
+    } else if (convCount >= 2 || rainCount >= 2) {
+      badge.textContent = `${Math.max(convCount, rainCount)} de ${total} pronósticos ven tormenta o lluvia`;
+    } else if (convCount === 0 && rainCount === 0) {
+      badge.textContent = `Los ${total} pronósticos coinciden en tiempo calmo`;
+    } else {
+      badge.textContent = `Pronósticos divididos (${Math.max(convCount, rainCount)} de ${total} ven lluvia)`;
+    }
+    badge.className = `consensus-pill ${convCount >= 2 || rainCount >= 2 ? "is-active" : ""}`;
+    const chips = (cons.models || [])
+      .filter((m) => m.available)
+      .map((m) => {
+        const estado = m.sees_convective && m.sees_rain
+          ? "tormenta/lluvia"
+          : m.sees_convective
+            ? "inestable"
+            : m.sees_rain
+              ? `${n(m.rain_6h_mm)} mm`
+              : "calmo";
+        return `<span class="model-chip"><strong>${m.label}</strong> ${estado}</span>`;
+      })
+      .join("");
+    $("outlook6hModels").innerHTML = chips;
+  } else {
+    badge.textContent = "Consenso 3 modelos: sin verificar";
+    badge.className = "consensus-pill is-unverified";
+    $("outlook6hModels").innerHTML = `<span class="model-chip">Sin conexión en vivo a ECMWF/GFS/ICON</span>`;
+  }
+
+  // Perfil vertical en vivo (isoterma 0 °C + cizalladura 500 hPa)
+  const vert = outlook.vertical || {};
+  if (vert.status === "ok") {
+    const parts = [];
+    if (Number.isFinite(vert.isoterma_0c_agl_min_m)) {
+      parts.push(`Isoterma 0 °C: <strong>${nInt(vert.isoterma_0c_agl_min_m)} m AGL</strong>`);
+    }
+    if (Number.isFinite(vert.cizalladura_10m_500hpa_max_ms)) {
+      parts.push(`Cizalladura 10m–500 hPa: <strong>${n(vert.cizalladura_10m_500hpa_max_ms)} m/s</strong>`);
+    }
+    if (Number.isFinite(vert.gradiente_700_500_max_c_km)) {
+      parts.push(`Gradiente 700–500: <strong>${n(vert.gradiente_700_500_max_c_km)} °C/km</strong>`);
+    }
+    $("outlook6hVertical").innerHTML = parts.join(" · ");
+  } else {
+    $("outlook6hVertical").textContent = "Perfil vertical en altura: sin verificar en esta consulta.";
+  }
+
+  $("outlook6hFootnote").textContent = hail.calibration_note || "";
+}
+
+function renderLiveEyes(liveEyes) {
+  const bar = $("liveEyesBar");
+  if (!bar) return;
+  if (!liveEyes) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const lt = liveEyes.lightning || {};
+  const pill = $("liveEyesPill");
+  if (lt.status === "ok") {
+    const lvl = lt.level === "alto" ? "alto" : lt.level === "moderado" ? "moderado" : "bajo";
+    pill.className = `pill-sm risk-${lvl}`;
+    pill.textContent = lvl === "alto" ? "Rayos cerca" : lvl === "moderado" ? "Rayos en zona" : "Satélite en vivo";
+    $("liveEyesHeadline").textContent = lt.headline || "Sin rayos cerca de Villa Mercedes";
+    $("liveEyesSummary").textContent = lt.summary || "";
+    const dt = parseUtc(lt.latest_scan_utc);
+    $("liveEyesTime").textContent = dt ? `Satélite ${stampFmt.format(dt).slice(-5)} h` : "";
+  } else {
+    pill.className = "pill-sm risk-moderado";
+    pill.textContent = "Sin verificar";
+    $("liveEyesHeadline").textContent = "No pudimos consultar el satélite de rayos en vivo";
+    $("liveEyesSummary").textContent = "Podés seguir el mapa y los avisos del SMN más abajo.";
+    $("liveEyesTime").textContent = "";
+  }
+}
+
 function classifyRisk(r, policy = currentPolicy) {
-  const mlPct = r.prob_tormenta_3h_pct;
+  const mlPct = primaryStormPct(r);
   const hi = Number.isFinite(policy?.ml_high_pct) ? policy.ml_high_pct : DEFAULT_POLICY.ml_high_pct;
   const mod = Number.isFinite(policy?.ml_moderate_pct) ? policy.ml_moderate_pct : DEFAULT_POLICY.ml_moderate_pct;
   const level =
@@ -365,7 +502,7 @@ function renderHour(scrollStrip = false) {
 
   $("stormHourTag").textContent = isNow ? `Ahora (${r.hour})` : `${r.hour} ART`;
   const badge = $("riskBadge");
-  const mlPct = r.prob_tormenta_3h_pct;
+  const mlPct = primaryStormPct(r);
   const { level: effectiveLevel, severeEvidence, hi, mod } = classifyRisk(r);
   badge.className = `risk-headline risk-${effectiveLevel}`;
   if (effectiveLevel === "alto") {
@@ -579,10 +716,11 @@ function isAcpActive(acp) {
   return Boolean(dt && Date.now() - dt.getTime() <= 3 * 3600 * 1000);
 }
 
-function renderMapAndZones(smn) {
+function renderMapAndZones(smn, liveEyes = null) {
   const acpVerified = smn?.acp_status === "ok";
   const acpAll = acpVerified ? smn?.acp_recent || smn?.acp_villa_mercedes || [] : [];
   const showRecent = $("showRecentAcpToggle")?.checked;
+  const showRadar = $("showRadarToggle")?.checked ?? true;
   const activeAcps = acpAll.filter(isAcpActive);
   const displayedAcps = showRecent ? acpAll : activeAcps;
   const obs = smn?.latest_observation;
@@ -655,6 +793,35 @@ function renderMapAndZones(smn) {
   }
   mapLayerGroup.clearLayers();
   zoneMarkers = {};
+
+  // Capa de radar de lluvia en vivo (RainViewer)
+  if (radarTileLayer) {
+    stormMap.removeLayer(radarTileLayer);
+    radarTileLayer = null;
+  }
+  const radarInfo = liveEyes?.radar;
+  if (showRadar && radarInfo?.status === "ok" && radarInfo.tile_url) {
+    radarTileLayer = L.tileLayer(radarInfo.tile_url, {
+      opacity: 0.55,
+      maxNativeZoom: 7,
+      maxZoom: 17,
+      attribution: "Radar: RainViewer",
+    }).addTo(stormMap);
+  }
+
+  // Rayos reales GOES-19 GLM (últimos 5 min, hasta 150 km)
+  const lightningPts = liveEyes?.lightning?.status === "ok" ? liveEyes.lightning.points || [] : [];
+  lightningPts.forEach((p) => {
+    L.circleMarker([p.lat, p.lon], {
+      radius: 5,
+      color: "#b45309",
+      weight: 1.5,
+      fillColor: "#facc15",
+      fillOpacity: 0.9,
+    })
+      .bindPopup(`<strong>Rayo detectado (satélite)</strong><br>A ${n(p.dist_km)} km de Villa Mercedes`)
+      .addTo(mapLayerGroup);
+  });
 
   // Polígonos GeoRSS reales del SMN
   displayedAcps.forEach((a) => {
@@ -738,6 +905,8 @@ function applyViewMode(mode) {
   $("modeTecnicoBtn").setAttribute("aria-pressed", String(isTech));
   $("technicalSection").hidden = !isTech;
   $("techTeaser").hidden = isTech;
+  const techFoot = $("outlook6hTechFoot");
+  if (techFoot) techFoot.hidden = !isTech;
   if (isTech && dayRows.length) {
     requestAnimationFrame(() => drawDetailChart($("detailChart"), CHART_META[kind]));
   }
@@ -829,8 +998,10 @@ async function loadGold(refresh = false) {
     const captureDate = parseUtc(src.latest_capture_utc);
     const loadedDate = parseUtc(src.loaded_at_utc);
     updateFreshness(captureDate);
+    renderOutlook6h(data.outlook_6h);
+    renderLiveEyes(data.live_eyes);
     renderSmn(data.smn);
-    renderMapAndZones(data.smn);
+    renderMapAndZones(data.smn, data.live_eyes);
     renderEvaluation(data.evaluation);
 
     $("originMeta").textContent = `Databricks · ${src.table} (${src.row_count} filas)${
@@ -862,8 +1033,14 @@ function bindEvents() {
     $("technicalSection").scrollIntoView({ behavior: "smooth", block: "start" });
   });
   $("showRecentAcpToggle").addEventListener("change", () => {
-    if (lastPayload) renderMapAndZones(lastPayload.smn);
+    if (lastPayload) renderMapAndZones(lastPayload.smn, lastPayload.live_eyes);
   });
+  const radarToggle = $("showRadarToggle");
+  if (radarToggle) {
+    radarToggle.addEventListener("change", () => {
+      if (lastPayload) renderMapAndZones(lastPayload.smn, lastPayload.live_eyes);
+    });
+  }
 
   document.querySelectorAll("[data-kind]").forEach((btn) => {
     btn.addEventListener("click", () => {

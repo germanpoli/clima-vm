@@ -1,5 +1,27 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 21 de diciembre de 2026, 15:55 ART (18:55 UTC) — Villa Mercedes.
+
+**Web local simplificada (cero jerga en Modo Simple) + Ojos en tiempo real USD 0 (Rayos GOES-19 GLM + Radar en vivo RainViewer) validados en local. `prod` permanece intacto.**
+- **Ojos en tiempo real ([live_eyes.py](src/clima_vm/gold/live_eyes.py) + [test_live_eyes.py](tests/test_live_eyes.py)):**
+  - **GOES-19 GLM (NOAA AWS S3 público, sin credenciales):** descarga en paralelo los últimos `15` archivos de 20 s (ventana continua de 5 min) vía `h5py`, calcula distancia Haversine y dirección cardinal desde Villa Mercedes (`30 / 80 / 150 km`) y devuelve puntos para el mapa Leaflet + resumen en lenguaje cotidiano. Verificado en vivo hoy (`18:48:40Z` / `15:48:40 ART`, latencia ~8 s, `4.38 s` totales).
+  - **Radar en vivo (RainViewer público):** obtiene el último fotograma de tiles de radar y lo superpone en Leaflet (`#showRadarToggle` activado por defecto) junto con los rayos GOES-19 y polígonos ACP del SMN.
+- **Limpieza de Modo Simple ([outlook_6h.py](src/clima_vm/gold/outlook_6h.py), [index.html](web/index.html), [app.js](web/app.js), [style.css](web/style.css)):**
+  - Cero jerga técnica visible en Modo Simple (`CAPE`, `cizalladura`, `isoterma 0 °C`, `gradiente`, `ECMWF/GFS/ICON` ocultos en `#outlook6hTechFoot` con `.outlook6h-foot[hidden] { display: none; }` y visibles solo al activar Modo Técnico).
+  - Nueva barra `#liveEyesBar` (*"Satélite en vivo"*) integrada en `#outlook6hCard`.
+- **Verificación local y visual (`http://127.0.0.1:8765`, Modo Simple, 0 errores en 40 requests):** **`186/186` tests en verde** y Ruff limpio. `h5py` agregado a `[dependency-groups].dev` en [pyproject.toml](pyproject.toml).
+
+Actualizado el 21 de diciembre de 2026, 15:42 ART (18:42 UTC) — Villa Mercedes.
+
+**Paso A completado en local: web simplificada ("Si salís en las próximas 6 h") con `Roca v3.2`, consenso `X de 3 modelos` (`ECMWF` + `GFS` + `ICON`), perfil vertical en vivo e índice físico de granizo. `prod` permanece intacto.**
+- **Chequeo operativo de `prod` (solo lectura):** los 3 jobs `[prod]` siguen `UNPAUSED` y los 3 `[dev]` `PAUSED`. Open-Meteo y REM 100 % `SUCCESS`; SMN con 14 corridas `SUCCESS` tras un fallo puntual por caída transitoria del SMN (`HTTP 503: Service Unavailable` en `run 50487453256545`, `04:05Z`). Evaluación en vivo (`1.044` emisiones, hasta `13:00 ART`): `MAE temp 1,81 °C`; en `767` pareadas contra obs pura, `Roca v3.2` marca Brier **`0.0389` vs `0.0597` de `v1`** (`-34,8 %`).
+- **Nuevos artefactos y cambios locales:**
+  - [outlook_6h.py](src/clima_vm/gold/outlook_6h.py): módulo puro + cliente liviano Open-Meteo que calcula el resumen de próximas 6 h (`Roca v3.2` prioritario con fallback a `v1`, consejo de paraguas, consenso `X de 3 modelos` con denominador honesto, perfil vertical en vivo `isoterma 0 °C AGL` + `cizalladura 10m–500 hPa` + `gradiente 700–500 hPa` reutilizando [vertical_profile.py](src/clima_vm/ml/vertical_profile.py), e índice físico de granizo `bajo`/`moderado`/`alto`/`aviso_oficial` sin inventar un `%` no calibrado).
+  - [serve_weather.py](scripts/serve_weather.py): `GOLD_QUERY` ahora incluye `prob_roca_inicio_3h_ml`, `prob_roca_inicio_3h_pct` y `modelo_roca_version`, y expone `outlook_6h` en `/api/gold` con degradación explícita `unverified` si falla la consulta en vivo.
+  - [index.html](web/index.html), [app.js](web/app.js) y [style.css](web/style.css): nueva tarjeta superior `#outlook6hCard` (*"Resumen rápido · Próximas 6 horas"*) y prioridad de `Roca v3.2` en la clasificación de riesgo.
+  - [test_outlook_6h.py](tests/test_outlook_6h.py): pruebas unitarias de `Roca v3.2`, ACP oficial, consenso con denominador honesto y métricas del perfil vertical.
+- **Verificación local y en vivo (`http://127.0.0.1:8765`, 0 errores de consola/red):** **`183/183` tests en verde** y Ruff limpio. En vivo hoy (`21/12 15:40 ART`): `3 de 3 modelos` ven inestabilidad y lluvia, `Roca v3.2` marca `20,9 %` (pico `17:00`), lluvia `56 % / 0,4 mm`, y perfil vertical con `CAPE 3.180 J/kg`, `cizalladura 38,0 m/s`, `gradiente 8,0 °C/km` e `isoterma 0 °C 4.145 m AGL` → **`Condiciones altas` de granizo**.
+
 Actualizado el 20 de diciembre de 2026, 15:55 ART (18:55 UTC) — Villa Mercedes.
 
 **Entrega 16 · Perfil Vertical (`isoterma 0 °C`, cizalladura profunda y gradiente 700–500 hPa) implementada y validada en `dev`; `prod` permanece 100 % intacto.**

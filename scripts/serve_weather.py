@@ -16,6 +16,8 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.sql import Disposition, Format, StatementState
 
 from clima_vm.environment import Environment, add_env_argument
+from clima_vm.gold.live_eyes import fetch_live_eyes
+from clima_vm.gold.outlook_6h import build_outlook_6h, fetch_live_piedralibre_signals
 from clima_vm.gold.public_package import StaticPackageDataSource, export_public_package_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +52,10 @@ SELECT
     nivel_riesgo_tormenta,
     prob_tormenta_3h_ml,
     prob_tormenta_3h_pct,
-    modelo_tormenta_version
+    modelo_tormenta_version,
+    prob_roca_inicio_3h_ml,
+    prob_roca_inicio_3h_pct,
+    modelo_roca_version
 FROM {GOLD_TABLE}
 ORDER BY hora_valida_local
 """.strip()
@@ -133,6 +138,8 @@ FLOAT_COLS = {
     "rafaga_kmh",
     "prob_tormenta_3h_ml",
     "prob_tormenta_3h_pct",
+    "prob_roca_inicio_3h_ml",
+    "prob_roca_inicio_3h_pct",
     "visibilidad_km",
     "presion_hpa",
     "obs_temperatura_c",
@@ -213,6 +220,8 @@ class GoldDataSource:
         cache_ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
         client: WorkspaceClient | None = None,
         clock: Callable[[], datetime] | None = None,
+        live_signals_fetcher: Callable[..., dict] | None = None,
+        live_eyes_fetcher: Callable[..., dict] | None = None,
     ):
         env = Environment(env)
         if cache_ttl_seconds < 0:
@@ -229,10 +238,16 @@ class GoldDataSource:
             ensure_databricks_cli_in_path()
             self.client = WorkspaceClient(profile=profile)
             self.warehouse_id, self.warehouse_name = resolve_warehouse(self.client, warehouse_id)
+            self._live_signals_fetcher = (
+                live_signals_fetcher if live_signals_fetcher is not None else fetch_live_piedralibre_signals
+            )
+            self._live_eyes_fetcher = live_eyes_fetcher if live_eyes_fetcher is not None else fetch_live_eyes
         else:
             self.client = client
             self.warehouse_id = warehouse_id or "test-warehouse"
             self.warehouse_name = warehouse_id or "test-warehouse"
+            self._live_signals_fetcher = live_signals_fetcher
+            self._live_eyes_fetcher = live_eyes_fetcher
         self._lock = threading.Lock()
         self._cache: dict | None = None
         self._cache_expires_at: datetime | None = None
@@ -307,6 +322,43 @@ class GoldDataSource:
 
         fetched_values = sorted({r["fetched_at_utc"] for r in rows if r.get("fetched_at_utc")})
         model_versions = sorted({r["modelo_tormenta_version"] for r in rows if r.get("modelo_tormenta_version")})
+        roca_versions = sorted({r["modelo_roca_version"] for r in rows if r.get("modelo_roca_version")})
+        smn_block = {
+            "checked_at_utc": checked_iso,
+            "obs_status": obs_status,
+            "obs_error": obs_error,
+            "latest_observation": latest_obs,
+            "acp_status": acp_status,
+            "acp_error": acp_error,
+            "acp_villa_mercedes": acp_vm,
+            "acp_recent": acp_recent,
+        }
+        live_signals = None
+        if self._live_signals_fetcher is not None:
+            try:
+                live_signals = self._live_signals_fetcher(now_utc=now)
+            except Exception as exc:  # noqa: BLE001 - degradación explícita
+                live_signals = {
+                    "checked_at_utc": checked_iso,
+                    "consensus": {"status": "unverified", "error": str(exc)},
+                    "vertical": {"status": "unverified", "error": str(exc)},
+                }
+        outlook_6h = build_outlook_6h(
+            gold_rows=rows,
+            smn=smn_block,
+            live_signals=live_signals,
+            now_utc=now,
+        )
+        live_eyes = None
+        if self._live_eyes_fetcher is not None:
+            try:
+                live_eyes = self._live_eyes_fetcher(now_utc=now)
+            except Exception as exc:  # noqa: BLE001 - degradación explícita
+                live_eyes = {
+                    "checked_at_utc": checked_iso,
+                    "lightning": {"status": "unverified", "error": str(exc), "points": []},
+                    "radar": {"status": "unverified", "error": str(exc)},
+                }
         return {
             "source": {
                 "table": self.gold_table,
@@ -315,22 +367,16 @@ class GoldDataSource:
                 "profile": self.profile,
                 "row_count": len(rows),
                 "latest_capture_utc": fetched_values[-1] if fetched_values else None,
-                "ml_model": model_versions[-1] if model_versions else None,
+                "ml_model": roca_versions[-1] if roca_versions else (model_versions[-1] if model_versions else None),
+                "ml_model_v1": model_versions[-1] if model_versions else None,
                 "loaded_at_utc": checked_iso,
                 "cache_ttl_seconds": self.cache_ttl_seconds,
                 "expires_at_utc": expires_iso,
             },
             "policy": dict(RISK_POLICY),
-            "smn": {
-                "checked_at_utc": checked_iso,
-                "obs_status": obs_status,
-                "obs_error": obs_error,
-                "latest_observation": latest_obs,
-                "acp_status": acp_status,
-                "acp_error": acp_error,
-                "acp_villa_mercedes": acp_vm,
-                "acp_recent": acp_recent,
-            },
+            "smn": smn_block,
+            "outlook_6h": outlook_6h,
+            "live_eyes": live_eyes,
             "evaluation_status": eval_status,
             "evaluation_error": eval_error,
             "evaluation": eval_rows if eval_rows is not None else [],

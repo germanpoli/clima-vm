@@ -49,6 +49,63 @@
     <div id="acpBanner" class="acp-banner" role="alert" hidden></div>
 
     <div id="content" hidden>
+      <!-- NIVEL 0: RESUMEN DIRECTO "SI SALÍS DE CASA EN LAS PRÓXIMAS 6 H" -->
+      <section id="outlook6hCard" class="card outlook6h-card" aria-label="Resumen para las próximas 6 horas" hidden>
+        <div class="outlook6h-head">
+          <div>
+            <p class="eyebrow">Resumen rápido · Próximas 6 horas</p>
+            <h2 id="outlook6hHeadline" class="outlook6h-headline">Si salís de casa en las próximas 6 h…</h2>
+          </div>
+          <span id="outlook6hConsensusBadge" class="consensus-pill">Consenso 3 modelos…</span>
+        </div>
+
+        <div class="outlook6h-grid">
+          <article class="outlook-tile" id="tileStorm">
+            <div class="outlook-tile-top">
+              <span class="outlook-tile-label">Tormenta</span>
+              <span id="outlookStormPill" class="pill-sm risk-bajo">—</span>
+            </div>
+            <div id="outlookStormValue" class="outlook-tile-value">—</div>
+            <p id="outlookStormNote" class="outlook-tile-note">—</p>
+          </article>
+
+          <article class="outlook-tile" id="tileRain">
+            <div class="outlook-tile-top">
+              <span class="outlook-tile-label">Lluvia · ¿Llevo paraguas?</span>
+              <span id="outlookRainPill" class="pill-sm risk-bajo">—</span>
+            </div>
+            <div id="outlookRainValue" class="outlook-tile-value">—</div>
+            <p id="outlookRainNote" class="outlook-tile-note">—</p>
+          </article>
+
+          <article class="outlook-tile" id="tileHail">
+            <div class="outlook-tile-top">
+              <span class="outlook-tile-label">Granizo</span>
+              <span id="outlookHailPill" class="pill-sm risk-bajo">—</span>
+            </div>
+            <div id="outlookHailValue" class="outlook-tile-value">—</div>
+            <p id="outlookHailNote" class="outlook-tile-note">—</p>
+          </article>
+        </div>
+
+        <div id="liveEyesBar" class="live-eyes-bar" hidden>
+          <div class="live-eyes-left">
+            <span id="liveEyesPill" class="pill-sm risk-bajo">En vivo</span>
+            <div>
+              <strong id="liveEyesHeadline">Revisando satélite de rayos…</strong>
+              <p id="liveEyesSummary" class="live-eyes-summary"></p>
+            </div>
+          </div>
+          <span id="liveEyesTime" class="live-eyes-time"></span>
+        </div>
+
+        <div id="outlook6hTechFoot" class="outlook6h-foot" hidden>
+          <div id="outlook6hModels" class="outlook6h-models"></div>
+          <div id="outlook6hVertical" class="outlook6h-vertical"></div>
+        </div>
+        <p id="outlook6hFootnote" class="outlook6h-footnote"></p>
+      </section>
+
       <!-- NIVEL 1: VISTA CLARA PARA CUALQUIER VECINO -->
       <section class="hero card">
         <div class="hero-left">
@@ -110,10 +167,16 @@
             <p class="eyebrow">Mapa en vivo · Epicentro y zonas</p>
             <h2>¿Mi zona está bajo aviso de tormenta?</h2>
           </div>
-          <label class="map-toggle">
-            <input id="showRecentAcpToggle" type="checkbox">
-            <span>Mostrar últimos avisos SMN registrados</span>
-          </label>
+          <div class="map-toggles">
+            <label class="map-toggle">
+              <input id="showRadarToggle" type="checkbox" checked>
+              <span>Mostrar radar de lluvia en vivo</span>
+            </label>
+            <label class="map-toggle">
+              <input id="showRecentAcpToggle" type="checkbox">
+              <span>Mostrar últimos avisos SMN registrados</span>
+            </label>
+          </div>
         </div>
 
         <div id="zoneChips" class="zone-chips" aria-label="Estado por barrio y localidad"></div>

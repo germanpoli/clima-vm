@@ -18,6 +18,7 @@ dev = [
     "databricks-dlt",
     "databricks-connect~=18.2.0",
     "ipykernel",
+    "h5py",
 ]
 
 [build-system]
