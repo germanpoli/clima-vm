@@ -1,5 +1,18 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 21 de diciembre de 2026, 21:33 ART (00:33 UTC del 22/12) — Villa Mercedes.
+
+**Entrega 17 (`WRF-SMN` 4 km regional, AWS S3 público `s3://smn-ar-wrf/`) implementada y validada en `dev`, más actualización de [AGENTS.md](AGENTS.md). `prod` permanece 100 % intacto (`21` tablas sin cambios).**
+- **Nuevos artefactos:** [wrf_smn.py](src/clima_vm/bronze/smn/wrf_smn.py) (proyección `Lambert_Conformal` 2D exacta sin asumir linealidad, recorte de punto central + vecindad `3×3`, filtro `_FillValue=1e20`), [wrf_smn.py](src/clima_vm/silver/wrf_smn.py) (incremental con `observability.py` + helper puro `deaccumulate_wrf_precipitation`) y [test_entrega17_wrf_smn.py](tests/test_entrega17_wrf_smn.py).
+- **Piloto real en `dev` sobre la corrida `2026-12-12 06Z` (plazos `9, 10, 11, 12` = `15:00` → `18:00 UTC`):**
+  - Fuente verificada activa y al día (ciclos `00/06/12/18Z`, último del `21/12 18Z` publicado `20:31Z`, `DX=DY=4.000 m`, condición inicial `GFS-DET`).
+  - Volumen real medido: **`141,29 MB`** en 4 archivos (`~35,3 MB/archivo`). Por consumo de ancho de banda y dependencia de GFS, queda documentado como **fuente de investigación / casos puntuales en `dev`** (no job continuo de 72 h en Free Edition).
+  - Verificación de dos puntos en la grilla Lambert: `villa_mercedes_centro` → celda `(661, 488)` a **`1,84 km`**; `villa_reynolds_saor` → celda `(659, 490)` a **`1,60 km`** (separación física ~11 km consistente).
+  - **Hallazgo real de contrato:** aunque el metadato `long_name` de `PP` dice `"Accumulated Total Precipitation"`, la verificación empírica demostró que en `WRFDETAR_01H` **`PP` ya es el acumulado horario del paso de 1 h** (en `SAOR`: `0,0214` → `0,0796` → `0,0` → `0,3291 mm`, `precip_semantica="acumulado_paso_1h_verificado"`).
+  - Tablas en `dev`: `bronze.dev_smn_wrf_raw` (`8` filas) → `silver.dev_smn_wrf_horario` (`8` filas; 2.ª corrida incremental: **`entradas_pendientes: 0, filas_reprocesadas: 0`**).
+  - Comparación física `12/12 06Z`: `Freezing_level` `4.050–4.156 m` MSL consistente con Entrega 16; precipitación débil (`0,0 mm` centro / `0,10 mm` máx 3×3 en VM; `0,33 mm` y `44,4 %` celdas húmedas en SAOR), alineada con `GFS` (su condición inicial) y por debajo de `ECMWF`.
+- **Verificación local y aislamiento:** **`216/216` tests en verde**, Ruff limpio, `databricks bundle validate --strict` OK en `dev` y `prod`, `prod` intacto (`21` tablas).
+
 Actualizado el 21 de diciembre de 2026, 21:18 ART (00:18 UTC del 22/12) — Villa Mercedes.
 
 **Entregas 14 (Corrección local + revisiones entre corridas), 15 (Ensambles 1/3/6 h) y 18B (GOES-19 GLM + ABI Banda 13 IR) implementadas y validadas en `dev`. `prod` permanece 100 % intacto (`21` tablas sin cambios).**
