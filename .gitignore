@@ -23,3 +23,11 @@ scratch/**
 !scratch/README.md
 **/explorations/**
 **/!explorations/README.md
+
+# Archivos internos de trabajo, bitácoras e instrucciones para agentes IA
+AGENTS.md
+continue.md
+CONTINUE.md
+SEGUIMIENTO.md
+auditoría_astra.md
+auditoria_astra.md

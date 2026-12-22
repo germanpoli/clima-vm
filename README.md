@@ -1,6 +1,19 @@
 # CLIMA VM
 
-Plataforma meteorológica end-to-end para **Villa Mercedes (San Luis, Argentina)** construida sobre **Databricks** (Unity Catalog, Delta Lake, Serverless Compute, Lakeflow Jobs, MLflow y AI/BI Lakeview) con presupuesto operativo **USD 0**, orientada a ingesta confiable de fuentes públicas, evaluación en vivo sin fuga temporal y predicción probabilística de inicio de tormentas a 3 horas (`Roca v3.2`).
+Plataforma meteorológica end-to-end para **Villa Mercedes (San Luis, Argentina)** construida sobre **Databricks** (Unity Catalog, Delta Lake, Serverless Compute, Lakeflow Jobs, MLflow y AI/BI Lakeview) con presupuesto operativo **USD 0**, orientada a la ingesta confiable de fuentes públicas, evaluación en vivo sin fuga temporal y predicción probabilística de tormentas (`Roca v3.2`).
+
+---
+
+## Contenido
+
+- [Arquitectura](#arquitectura)
+- [Decisiones técnicas clave](#decisiones-técnicas-clave)
+- [Métricas verificadas (`prod`)](#métricas-verificadas-prod)
+- [Orquestación Lakeflow (DABs)](#orquestación-lakeflow-dabs)
+- [Estructura del repositorio](#estructura-del-repositorio)
+- [Comandos reproducibles](#comandos-reproducibles-windows-powershell)
+- [Seguridad y publicación en GitHub](#seguridad-y-publicación-en-github)
+- [Documentación técnica](#documentación-técnica)
 
 ---
 
@@ -11,29 +24,32 @@ El sistema implementa una arquitectura **Medallion (`clima_vm.bronze` → `clima
 ```mermaid
 flowchart LR
     subgraph Sources["Fuentes públicas (USD 0)"]
-        OM["Open-Meteo Forecast & Historical API"]
-        SMN["SMN (tiepre ZIP, ACP GeoRSS, RMA16)"]
+        OM["Open-Meteo Forecast, Historical & Ensemble API"]
+        SMN["SMN (tiepre ZIP, ACP GeoRSS, RMA16, WRF)"]
         IEM["IEM ASOS/METAR SAOR (METAR + SPECI)"]
         REM["REM San Luis (Estaciones 42, 60, 88)"]
+        GOES["NOAA GOES-19 (GLM + ABI)"]
     end
 
     subgraph Bronze["clima_vm.bronze (Delta raw + SHA-256)"]
-        B_OM["open_meteo_raw / open_meteo_historical_raw"]
-        B_SMN["smn_observaciones_raw / smn_acp_raw / smn_radar_raw"]
+        B_OM["open_meteo_raw / historical / single_runs / ensemble / vertical"]
+        B_SMN["smn_observaciones_raw / smn_acp_raw / smn_radar_raw / wrf"]
         B_IEM["iem_metar_saor_raw"]
         B_REM["rem_san_luis_raw"]
+        B_GOES["goes19_glm_raw / goes19_abi_c13_raw"]
     end
 
     subgraph Silver["clima_vm.silver (Normalizado, incremental y cuarentena)"]
-        S_OM["pronostico_horario / open_meteo_historico_horario"]
+        S_OM["pronostico_horario / historico / corridas / ensamble / perfil_vertical"]
         S_SMN["smn_observaciones / smn_boletin_nacional / smn_boletin_cuarentena / smn_acp"]
         S_IEM["metar_saor_eventos / metar_saor_horario"]
         S_REM["rem_observaciones_horarias"]
+        S_GOES["goes19_glm_ventanas / goes19_abi_c13"]
         S_CTRL["control_procesamiento"]
     end
 
     subgraph Gold["clima_vm.gold + MLflow UC"]
-        G_DS["dataset_tormentas_horario"]
+        G_DS["dataset_tormentas_horario / dataset_lluvia_horario"]
         ML["MLflow + UC Models (roca_tormentas_3h @prod / tormenta_prob_3h @prod)"]
         G_EM["predicciones_emitidas (appendOnly) -> pronostico_vigente_horario"]
         G_EV["evaluacion_tormentas_vivo"]
@@ -48,13 +64,16 @@ flowchart LR
     SMN --> B_SMN --> S_SMN
     IEM --> B_IEM --> S_IEM
     REM --> B_REM --> S_REM
+    GOES --> B_GOES --> S_GOES
 
     S_OM -.-> S_CTRL
     S_SMN -.-> S_CTRL
     S_REM -.-> S_CTRL
+    S_GOES -.-> S_CTRL
 
     S_OM --> G_DS --> ML
     S_IEM --> G_DS
+    S_REM --> G_DS
     S_OM --> G_EM
     ML --> G_EM
     G_EM --> G_EV
@@ -73,7 +92,7 @@ flowchart LR
 
 - **Aislamiento cerrado `dev` / `prod` ([environment.py](src/clima_vm/environment.py), [test_environment.py](tests/test_environment.py)):**
   - Un único catálogo `clima_vm` con prefijo `dev_` en tablas, modelos registrados y experimentos de MLflow.
-  - Contrato validado por AST: toda función `run(..., *, env)` comienza con `env = Environment(env)` y prohíbe nombres de catálogo/esquema hardcodeados.
+  - Contrato validado por AST: toda función `run(..., *, env)` comienza con `env = Environment(env)` y prohíbe nombres de catálogo o esquema fijos en el código.
   - En [databricks.yml](databricks.yml), los schedules del bundle quedan `PAUSED` en `dev` y `UNPAUSED` únicamente en `prod`, sin credenciales ni hosts personales versionados.
 
 - **Emisiones inmutables y evaluación sin fuga ([forecast_current.py](src/clima_vm/gold/forecast_current.py), [live_evaluation.py](src/clima_vm/gold/live_evaluation.py)):**
@@ -95,11 +114,11 @@ flowchart LR
   - Split temporal en 3 bloques (`70 % / 15 % / 15 %`) con purga de 3 horas entre fronteras, calibración sigmoide *out-of-fold* con `GroupKFold(5)` sobre bloques semanales de 7 días y selección de modelo exclusivamente sobre validación.
 
 - **Web local transparente ([serve_weather.py](scripts/serve_weather.py), [web/](web/index.html)):**
-  - Sirve en `http://127.0.0.1:8765` consultando `clima_vm.gold` y `clima_vm.silver` vía Databricks SQL Statement Execution API con caché TTL de 5 minutos, política unificada de riesgo (`v1`: `20 %` moderado / `40 %` alto), 3 estados explícitos para fuentes SMN (nunca convierte errores en listas vacías) y mapa Leaflet con polígonos GeoRSS ACP.
+  - Sirve en `http://127.0.0.1:8765` consultando `clima_vm.gold` y `clima_vm.silver` vía Databricks SQL Statement Execution API con caché TTL de 5 minutos, resumen de próximas 6 horas, consenso multi-modelo, capas en vivo (rayos GOES-19 GLM, radar y polígonos GeoRSS ACP) y estados explícitos de error (nunca oculta fallos como listas vacías).
 
 ---
 
-## Métricas verificadas (`prod`, al 17/12/2026)
+## Métricas verificadas (`prod`)
 
 | Componente | Alcance observado | Métricas clave |
 |---|---|---|
@@ -118,6 +137,8 @@ flowchart LR
 | [resources/clima_vm_smn.job.yml](resources/clima_vm_smn.job.yml) | Horario (`0 5 * * * ?`) | `bronze_smn_observaciones` → `silver_smn_observaciones` → `silver_smn_boletin_nacional`; en paralelo `bronze_smn_acp` → `silver_smn_acp`; `gold_evaluacion_vivo` tras ambos Silver |
 | [resources/clima_vm_rem.job.yml](resources/clima_vm_rem.job.yml) | Horario (`0 12 * * * ?`) | `bronze_rem_san_luis` → `silver_rem_observaciones` |
 | [resources/clima_vm_train_roca_v3.job.yml](resources/clima_vm_train_roca_v3.job.yml) | Manual | Entrenamiento y registro de `roca_tormentas_3h` (`@challenger`) |
+| [resources/clima_vm_train_roca_lluvia.job.yml](resources/clima_vm_train_roca_lluvia.job.yml) | Manual | Entrenamiento y evaluación de `roca_lluvia_3h` (`dev`) |
+| [resources/clima_vm_train_roca_vertical.job.yml](resources/clima_vm_train_roca_vertical.job.yml) | Manual | Entrenamiento experimental con perfil vertical (`dev`) |
 | [resources/clima_vm_train_storm.job.yml](resources/clima_vm_train_storm.job.yml) | Manual | Entrenamiento baseline `tormenta_prob_3h` |
 | [resources/clima_vm_train_storm_v2.job.yml](resources/clima_vm_train_storm_v2.job.yml) | Manual | Entrenamiento candidato v2 de `tormenta_prob_3h` |
 | [resources/clima_vm_validation.job.yml](resources/clima_vm_validation.job.yml) | Manual | Validación de acceso por capa (`bronze` → `silver` → `gold`) |
@@ -127,10 +148,13 @@ flowchart LR
 ## Estructura del repositorio
 
 ```text
+├── README.md                      # Visión general, arquitectura y guía de uso
 ├── databricks.yml                 # Configuración Declarative Automation Bundle (dev / prod)
 ├── pyproject.toml                 # Dependencias y configuración Ruff / Python 3.12
+├── docs/                          # Documentación técnica e informes de verificación
 ├── dashboards/
 │   └── clima_vm_tormentas.lvdash.json  # Dashboard AI/BI Lakeview
+├── fixtures/                      # Semillas y datos curados de referencia sin datos personales
 ├── resources/                     # Definiciones de Lakeflow Jobs
 ├── scripts/
 │   ├── check_remote_spark.py      # Verificación de sesión serverless y acceso UC
@@ -140,12 +164,12 @@ flowchart LR
 │   └── clima_vm/
 │       ├── environment.py         # Resolución cerrada dev / prod
 │       ├── observability.py       # Control incremental, redacción y reintentos Delta
-│       ├── bronze/                # Ingesta Open-Meteo, SMN, REM San Luis e IEM METAR
-│       ├── silver/                # Normalización, boletín nacional, METAR+SPECI y diagnóstico
-│       ├── gold/                  # Emisiones congeladas, vigente y evaluación en vivo
-│       └── ml/                    # Features, splits con purga y entrenamiento MLflow/UC
-├── tests/                         # Suite unitaria sin sesión remota (105 tests)
-└── web/                           # Interfaz Simple / Mapa Leaflet / Técnico
+│       ├── bronze/                # Ingesta Open-Meteo, SMN, REM, IEM METAR, GOES-19 y WRF
+│       ├── silver/                # Normalización, boletín nacional, METAR+SPECI y radar
+│       ├── gold/                  # Emisiones congeladas, vigente, evaluación y catálogo
+│       └── ml/                    # Features, splits con purga, ensambles y entrenamiento
+├── tests/                         # Suite unitaria sin sesión remota (220 tests)
+└── web/                           # Interfaz Simple / Mapa Leaflet / Modo Técnico
 ```
 
 ---
@@ -189,8 +213,19 @@ Disponible en `http://127.0.0.1:8765`. Para pruebas de desarrollo usar `--env de
 
 ---
 
-## Documentación adicional
+## Seguridad y publicación en GitHub
 
-- [Estado del proyecto y bitácora operativa](continue.md)
-- [Seguimiento por entrega](SEGUIMIENTO.md)
-- [Capas Bronze](src/clima_vm/bronze/README.md) · [Silver](src/clima_vm/silver/README.md) · [Gold](src/clima_vm/gold/README.md) · [Pruebas](tests/README.md)
+Este repositorio es público. Antes de confirmar (`commit`) o subir (`push`) cualquier cambio a GitHub, se deben cumplir estrictamente estas reglas:
+
+- **Cero credenciales ni secretos:** nunca subir tokens, claves API, contraseñas, certificados (`*.pem`, `*.key`, `*.pfx`), archivos `.env` ni `.databrickscfg`.
+- **Cero datos sensibles o privados:** no incluir correos personales, hosts/URLs reales del workspace de Databricks, rutas locales con nombres de usuario ni datos personales de terceros. Usar siempre variables de entorno o placeholders parametrizados (como `${workspace.current_user.userName}`).
+- **Sin archivos internos en el repo público:** las notas de trabajo, bitácoras internas, borradores y archivos de instrucciones para herramientas locales permanecen fuera del control de versiones (listados en `.gitignore`).
+- **Revisión previa y consulta ante la duda:** revisar siempre `git status` y `git diff` antes de publicar. **Si existe cualquier duda sobre si un archivo, dato o configuración es seguro para subir a GitHub, frenar y consultar primero al responsable del repositorio antes de hacer `commit` o `push`.**
+
+---
+
+## Documentación técnica
+
+- [Índice de documentación técnica](docs/README.md)
+- [Revisión inicial del entorno Databricks](docs/revision_databricks.md)
+- [Capa Bronze](src/clima_vm/bronze/README.md) · [Capa Silver](src/clima_vm/silver/README.md) · [Capa Gold](src/clima_vm/gold/README.md) · [Pruebas locales](tests/README.md)
