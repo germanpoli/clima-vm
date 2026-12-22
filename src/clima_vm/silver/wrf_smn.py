@@ -16,7 +16,7 @@ from clima_vm.environment import Environment, add_env_argument
 from clima_vm.observability import filter_pending_inputs, record_processing_batch, record_processing_failure
 
 TRANSFORMER_NAME = "silver_smn_wrf_horario"
-TRANSFORMER_VERSION = "v1"
+TRANSFORMER_VERSION = "v2_pp_1h_verificado"
 
 
 def deaccumulate_wrf_precipitation(df: pd.DataFrame) -> pd.DataFrame:
@@ -161,7 +161,7 @@ def run(spark, *, env: Environment, full_refresh: bool = False) -> dict:
             f"CREATE TABLE IF NOT EXISTS {silver} USING DELTA AS SELECT * FROM vm_silver_smn_wrf_source WHERE FALSE"
         ).collect()
         merge_res = spark.sql(f"""
-            MERGE INTO {silver} AS t
+            MERGE WITH SCHEMA EVOLUTION INTO {silver} AS t
             USING vm_silver_smn_wrf_source AS s
             ON t.location_id = s.location_id
                AND t.run_init_utc = s.run_init_utc

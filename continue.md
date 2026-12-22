@@ -1,5 +1,15 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 21 de diciembre de 2026, 21:35 ART (00:35 UTC del 22/12) — Villa Mercedes.
+
+**Entrega 17 (WRF-SMN 4 km regional desde S3 público anónimo) completada y validada en `dev`. `prod` permanece 100 % intacto (`21` tablas sin cambios).**
+- **Nuevos artefactos:** [wrf_smn.py (Bronze)](src/clima_vm/bronze/smn/wrf_smn.py) (descarga desde `smn-ar-wrf.s3.amazonaws.com`, búsqueda exacta en grilla 2D `lambert_conformal_conic` `4.000 m`, recorte de 2 puntos + vecindad `3×3` con descarte de `FillValue`), [wrf_smn.py (Silver)](src/clima_vm/silver/wrf_smn.py) (`v2_pp_1h_verificado` con evolución de esquema y `deaccumulate_wrf_precipitation` preservado para productos acumulados) y [test_entrega17_wrf_smn.py](tests/test_entrega17_wrf_smn.py).
+- **Piloto real en `dev` (`2026-12-12 06:00Z`, plazos `9..12` → `12:00..15:00 ART`, `GFS-DET`, `4` archivos / `141,29 MB` transferidos, solo recorte guardado en Delta):**
+  - `bronze.dev_smn_wrf_raw` (`8` filas) → `silver.dev_smn_wrf_horario` (`8` filas; 2.ª corrida incremental: **`entradas_pendientes: 0, filas_reprocesadas: 0`**).
+  - Dos celdas reales distintas: `villa_mercedes_centro` `(661, 488)` a **`1,84 km`** y `villa_reynolds_saor` `(659, 490)` a **`1,60 km`**.
+  - Semántica de precipitación `PP` verificada empíricamente como acumulado de paso 1 h (`precip_semantica = acumulado_paso_1h_verificado`): en `SAOR`, `0,0214` → `0,0796` → `0,0` → `0,3291 mm` (`15:00 ART`), y en `Villa Mercedes` vecindad `3×3` hasta `0,1035 mm` con nivel de congelación `4.022–4.164 m`.
+- **Verificación local y aislamiento:** **`216/216` tests en verde**, Ruff 100 % limpio, `databricks bundle validate --strict` OK en `dev` y `prod`, y `information_schema.tables` confirmó `prod` intacto (`21` tablas).
+
 Actualizado el 21 de diciembre de 2026, 21:33 ART (00:33 UTC del 22/12) — Villa Mercedes.
 
 **Entrega 17 (`WRF-SMN` 4 km regional, AWS S3 público `s3://smn-ar-wrf/`) implementada y validada en `dev`, más actualización de [AGENTS.md](AGENTS.md). `prod` permanece 100 % intacto (`21` tablas sin cambios).**
