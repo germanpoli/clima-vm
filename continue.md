@@ -1,5 +1,14 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 21 de diciembre de 2026, 21:42 ART (00:42 UTC del 22/12) — Villa Mercedes.
+
+**Entregas 18A (Radar georreferenciado) y 19 (Movimiento y llegada vs persistencia) implementadas y validadas en `dev`. `prod` permanece 100 % intacto (`21` tablas sin cambios).**
+- **Nuevos artefactos:** [radar_motion.py](src/clima_vm/ml/radar_motion.py) (núcleo puro Python/NumPy: georreferenciación exacta Web Mercator EPSG:3857, decodificador PNG propio con validación CRC32 sin Pillow, leyenda de reflectividad dBZ, extracción de celdas conectadas con área km² y borde más cercano, seguimiento cuadro a cuadro con velocidad de aproximación, distancia lateral mínima, suspensión de ETA ante `fusion_o_division`/`hueco_temporal`/`pasa_al_costado` y evaluación `evaluate_motion_vs_persistence`), [radar_sequence.py](src/clima_vm/bronze/smn/radar_sequence.py) (Bronze), [radar_objects.py](src/clima_vm/silver/radar_objects.py) (Silver + Gold incremental) y [test_entrega18a_19_radar_motion.py](tests/test_entrega18a_19_radar_motion.py).
+- **Corrida real en `dev` (secuencia de control despejada `20:50` → `21:40 ART`, `6` fotogramas consecutivos de 10 min, tile `z=6, x=20, y=38` sobre Villa Mercedes + RMA16 ±250 km, `2.004 bytes` totales):**
+  - `bronze.dev_radar_secuencia_raw` (`6` fotogramas) → `silver.dev_radar_frames` (`6` filas `ok_sin_ecos_control`) + `silver.dev_radar_objetos` (`0` objetos) + `gold.dev_radar_movimiento_llegada` (`4/4` negativos correctos a horizonte `20 min`, **`0` falsas llegadas**).
+  - 2.ª corrida incremental: **`entradas_pendientes: 0, filas_reprocesadas: 0`**.
+- **Verificación local y aislamiento:** **`220/220` tests en verde** (incluyendo tormenta en aproximación superando persistencia, tormenta lateral sin falsa llegada y hueco temporal), Ruff 100 % limpio, `databricks bundle validate --strict` OK en `dev` y `prod`, y `prod` intacto (`21` tablas).
+
 Actualizado el 21 de diciembre de 2026, 21:35 ART (00:35 UTC del 22/12) — Villa Mercedes.
 
 **Entrega 17 (WRF-SMN 4 km regional desde S3 público anónimo) completada y validada en `dev`. `prod` permanece 100 % intacto (`21` tablas sin cambios).**
