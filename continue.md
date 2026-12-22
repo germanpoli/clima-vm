@@ -1,5 +1,30 @@
 # CLIMA VM — Estado del proyecto
 
+Actualizado el 21 de diciembre de 2026, 21:18 ART (00:18 UTC del 22/12) — Villa Mercedes.
+
+**Entregas 14 (Corrección local + revisiones entre corridas), 15 (Ensambles 1/3/6 h) y 18B (GOES-19 GLM + ABI Banda 13 IR) implementadas y validadas en `dev`. `prod` permanece 100 % intacto (`21` tablas sin cambios).**
+- **Entrega 14 · Corrección local causal y revisiones entre corridas (`dev`):**
+  - Nuevos artefactos: [local_correction.py](src/clima_vm/ml/local_correction.py) (`T19` viento vectorial/calma/giro mínimo 359°→1°, `T33` residuos causales con `obs_lag_hours=1`, `T21` revisiones entre corridas sin fuga), [local_correction_eval.py](src/clima_vm/gold/local_correction_eval.py) y [test_entrega14_local_correction.py](tests/test_entrega14_local_correction.py).
+  - Evaluación real en `dev` sobre `gold.dev_dataset_lluvia_horario` (`11.232` filas; split temporal con purga 3 h: `7.862` train / `1.682` val / `1.682` test; `100 %` cobertura de residuo 6 h):
+    - **Proveedor directo:** MAE **`1,4246 °C`**, RMSE `1,9277 °C`, Bias `+0,1594 °C`.
+    - **Corrección estacional simple:** MAE `1,4102 °C` (`-1,0 %`), RMSE `1,8685 °C`.
+    - **Residuo 6 h calibrado (`alpha=0.6` elegido en `val`):** MAE **`1,1935 °C`** (`-16,2 %`), RMSE `1,6815 °C`.
+    - **Corrección combinada (`alpha=0.6, beta=0.3` elegidos en `val`):** MAE **`1,1566 °C`** (**`-18,8 %`** vs proveedor directo), RMSE **`1,6262 °C`**, Bias **`-0,0347 °C`**.
+  - Tablas Gold en `dev`: `gold.dev_correccion_local_horaria` (`11.232` filas) y `gold.dev_revisiones_corridas` (`12` filas sobre el `2026-12-12`: p. ej. `ecmwf_ifs025` a `14:00Z` revisó lluvia al alza `+5,5 mm` con `persistencia_senal=2`; `icon_global` a `17:00Z` marcó `se_retiro_senal`).
+- **Entrega 15 · Ensambles y pronóstico coherente por intervalo 1, 3 y 6 h (`dev`):**
+  - Nuevos artefactos: [ensemble_intervals.py](src/clima_vm/ml/ensemble_intervals.py) (Contratos A *alguna hora > umbral* y B *acumulado > umbral*, control sintético Astra §14.1 y monotonicidad `1 h <= 3 h <= 6 h`), [open_meteo_ensemble.py](src/clima_vm/bronze/historical/open_meteo_ensemble.py), [open_meteo_ensemble.py](src/clima_vm/silver/open_meteo_ensemble.py) y [test_entrega15_ensemble.py](tests/test_entrega15_ensemble.py) (`T15`).
+  - Corrida real en `dev` (`ecmwf_ifs025`, `51` miembros, `48` h): `bronze.dev_open_meteo_ensemble_raw` (`1` captura) → `silver.dev_open_meteo_ensemble_miembros` (`2.448` filas; 2.ª corrida incremental: **`entradas_pendientes: 0, filas_reprocesadas: 0`**) → `gold.dev_ensamble_intervalos` (`3` horizontes sobre `48/51` miembros completos, `cobertura_ok=true`):
+    - **1 h:** Contrato A `6,25 %` (`3/48`), Contrato B `2,08 %` (`1/48`), `p90 0,07 mm`.
+    - **3 h:** Contrato A `10,42 %` (`5/48`), Contrato B `4,17 %` (`2/48`), `p90 0,21 mm`.
+    - **6 h:** Contrato A `18,75 %` (`9/48`), Contrato B `6,25 %` (`3/48`), `p90 0,36 mm`.
+- **Entrega 18B · GOES-19 GLM + ABI Banda 13 (10,3 µm) en Medallion (`dev`):**
+  - Nuevos artefactos: [glm_and_abi.py](src/clima_vm/bronze/goes/glm_and_abi.py) (separación eventos/grupos/destellos + QC `flash_quality_flag == 0` + proyección geoestacionaria exacta GOES-R PUG Vol. 3 para ABI C13), [goes19_observaciones.py](src/clima_vm/silver/goes19_observaciones.py) (anillos `0–25 / 25–50 / 50–100 km`, densidad por `1.000 km²`, enfriamiento IR y control estricto `T36`) y [test_entrega18b_goes19.py](tests/test_entrega18b_goes19.py).
+  - Corrida real en `dev` sobre el episodio de granizo `2026-12-12 16:30Z` (`13:30 ART`):
+    - **GLM:** `bronze.dev_goes19_glm_raw` (`15/15` archivos, `100 %` cobertura) → `silver.dev_goes19_glm_ventanas`: **`74` destellos en `0–25 km`** (densidad `37,69 / 1.000 km²`), `5` en `25–50 km`, `38` en `50–100 km` (**`117` en `0–100 km`**, **`23,4 destellos/min`**, rayo más cercano a **`4,21 km`**; separados de `53.916` grupos y `118.969` eventos).
+    - **ABI C13 (`100 km` alrededor de Villa Mercedes):** `bronze.dev_goes19_abi_c13_raw` (`2` barridos) → `silver.dev_goes19_abi_c13`: `16:20Z` `tb_min -60,62 °C` (`12,12 %` píxeles `< -40 °C`) → `16:30Z` **`tb_min -61,42 °C`** (`delta -0,80 °C`, área `< -40 °C` subió a **`16,14 %`**, `100 %` DQF ok).
+    - Segunda corrida incremental de Silver GOES-19: **`entradas_pendientes: 0, filas_reprocesadas: 0`** en ambas tablas.
+- **Verificación local y aislamiento:** **`213/213` tests en verde** (`+27` nuevos), Ruff 100 % limpio, `databricks bundle validate --strict` OK en `dev` y `prod`, y `information_schema.tables` confirmó que solo se crearon 9 tablas `dev_` nuevas (`prod` intacto en `21` tablas).
+
 Actualizado el 21 de diciembre de 2026, 15:55 ART (18:55 UTC) — Villa Mercedes.
 
 **Web local simplificada (cero jerga en Modo Simple) + Ojos en tiempo real USD 0 (Rayos GOES-19 GLM + Radar en vivo RainViewer) validados en local. `prod` permanece intacto.**
